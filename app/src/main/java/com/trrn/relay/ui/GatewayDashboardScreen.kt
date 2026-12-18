@@ -90,7 +90,8 @@ fun GatewayDashboardScreen(
     onRecheckAll: () -> Unit,
     onResetPairing: () -> Unit,
     onHangupCall: () -> Unit,
-    onSwitchRole: () -> Unit
+    onSwitchRole: () -> Unit,
+    onDismissUssd: () -> Unit = {}
 ) {
     var showSettings by remember { mutableStateOf(false) }
 
@@ -232,6 +233,37 @@ fun GatewayDashboardScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFF92400E)
                         )
+                    }
+                }
+            }
+
+            state.activeUssdCode?.let { ussdCode ->
+                item {
+                    Surface(
+                        color = Color(0xFFFFF7ED),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color(0xFFFDBA74)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "USSD Running: $ussdCode",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF9A3412)
+                            )
+                            Text(
+                                text = state.activeUssdMessage ?: "Waiting for carrier response. Carrier USSD has no cancel option while running.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF7C2D12)
+                            )
+                            OutlinedButton(onClick = onDismissUssd) {
+                                Text("Hide & Ignore Result")
+                            }
+                        }
                     }
                 }
             }

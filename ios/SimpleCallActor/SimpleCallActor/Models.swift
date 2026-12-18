@@ -85,6 +85,7 @@ struct UssdSessionState: Equatable {
     let message: String
     let simSlot: Int
     let requestId: String?
+    var canCancel: Bool = false
 }
 
 struct SignalingEnvelope: Codable {

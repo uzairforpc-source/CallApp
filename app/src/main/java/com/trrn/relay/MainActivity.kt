@@ -140,6 +140,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onResetPairing = { gatewayService?.resetPairingAndPasscode() },
                             onHangupCall = { gatewayService?.hangupActiveCall() },
+                            onDismissUssd = { gatewayService?.dismissActiveUssd() },
                             onSwitchRole = {
                                 stopService(Intent(this@MainActivity, GatewayForegroundService::class.java))
                                 prefs.setSelectedRole(null)

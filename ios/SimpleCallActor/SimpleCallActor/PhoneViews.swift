@@ -96,6 +96,11 @@ struct ActorRootView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background((client.isInCall ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color.white).ignoresSafeArea())
+        .onChange(of: client.callState) { next in
+            if next == .idle {
+                dialNumber = ""
+            }
+        }
     }
 }
 
@@ -135,10 +140,21 @@ struct IosUssdOverlay: View {
                 }
                 .frame(maxHeight: 200)
 
+                if session.status == "running" && !session.canCancel {
+                    Text("No cancel option from carrier — hiding only ignores late results.")
+                        .font(.caption)
+                        .foregroundColor(Color(red: 1.0, green: 0.80, blue: 0.35))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.08))
+                        .cornerRadius(8)
+                }
+
                 Button {
                     onDismiss()
                 } label: {
-                    Text(session.status == "running" ? "Close" : "Dismiss")
+                    Text(session.status == "running" ? "Hide & Ignore Result" : "Dismiss")
                         .font(.headline)
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)
@@ -478,10 +494,11 @@ struct IosKeypadView: View {
                         .font(.system(size: 32))
                         .foregroundColor(.white)
                         .frame(width: 82, height: 82)
-                        .background(Color(red: 0.20, green: 0.78, blue: 0.35))
+                        .background(client.isDialCooldown ? Color.gray.opacity(0.55) : Color(red: 0.20, green: 0.78, blue: 0.35))
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .disabled(client.isDialCooldown)
 
                 Button {
                     if !dialNumber.isEmpty {
@@ -1193,7 +1210,7 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.5.0")
+                    LabeledContent("Version", value: "1.5.1")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

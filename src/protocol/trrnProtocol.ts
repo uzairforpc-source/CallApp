@@ -258,6 +258,12 @@ export type SignalingMessage =
       requestId?: string;
     }
   | {
+      type: 'USSD_CANCEL';
+      deviceId: string;
+      requestId?: string;
+      ussdCode?: string;
+    }
+  | {
       type: 'BLE_WAKE';
       deviceId: string;
       deviceName?: string;

@@ -36,6 +36,7 @@ final class ActorClient: ObservableObject {
     @Published var bluetoothStatusText: String = "Bluetooth Auto-Wake ready."
     @Published var callKitEnabled: Bool = true
     @Published var keepAliveWhileLocked: Bool = true
+    @Published var isDialCooldown: Bool = false
 
     @Published var discoveredHostIp: String? = nil
     @Published var manualHostIp: String = ""
@@ -65,8 +66,15 @@ final class ActorClient: ObservableObject {
     private var activeSessionToken: String?
     private var activeHostAddress: String?
     private var activeRequestId: String?
+    private var activeUssdRequestId: String?
+    private var cancelledUssdRequestIds: Set<String> = []
+    private var ussdTimeoutTask: Task<Void, Never>?
+    private var dialCooldownTask: Task<Void, Never>?
     private var callStartedAt: Date = Date.distantPast
     private var lastHangupAt: Date = Date.distantPast
+    private var lastCallEndedAt: Date = Date.distantPast
+    private var lastDialNumber: String = ""
+    private var lastDialAt: Date = Date.distantPast
     private var reconnectAttempt: Int = 0
     private var pendingPasscode: String?
     private var isManualUnpair: Bool = false
@@ -861,7 +869,9 @@ final class ActorClient: ObservableObject {
                 callDurationSec = 0
                 callDirection = "out"
                 activeRequestId = nil
+                activeNumber = ""
                 callState = .idle
+                triggerDialCooldown()
                 if isBound && keepAliveWhileLocked {
                     BackgroundKeepAlive.shared.resumeAfterCall()
                 }
@@ -877,7 +887,38 @@ final class ActorClient: ObservableObject {
             let state = env.state ?? "response"
             let message = env.message ?? (state == "running" ? "Running \(code)..." : "Done")
             let slot = env.simSlot ?? selectedSimSlot
-            ussdSession = UssdSessionState(code: code, status: state, message: message, simSlot: slot, requestId: env.requestId)
+            let reqId = env.requestId
+
+            // Ignore stale responses for USSD requests the user already closed/cancelled
+            if let reqId, cancelledUssdRequestIds.contains(reqId) {
+                return
+            }
+            if let activeId = activeUssdRequestId, let reqId, reqId != activeId {
+                return
+            }
+
+            if state != "running" {
+                ussdTimeoutTask?.cancel()
+                ussdTimeoutTask = nil
+                activeUssdRequestId = nil
+            }
+
+            // Never pop a USSD modal over an active or ringing phone call; send a quiet notification instead
+            if callState != .idle {
+                if state == "response" || state == "error" {
+                    NotificationHelper.shared.notifyUssd(code: code, text: message)
+                }
+                return
+            }
+
+            ussdSession = UssdSessionState(
+                code: code,
+                status: state,
+                message: message,
+                simSlot: slot,
+                requestId: reqId,
+                canCancel: false
+            )
             if state == "response" || state == "error" {
                 NotificationHelper.shared.notifyUssd(code: code, text: message)
             }
@@ -976,6 +1017,8 @@ final class ActorClient: ObservableObject {
             callDirection = "out"
             callDurationSec = 0
             activeRequestId = nil
+            activeNumber = ""
+            triggerDialCooldown()
             errorBanner = "Connection lost — call ended safely on this phone."
         }
         if isBound && keepAliveWhileLocked {
@@ -1019,6 +1062,19 @@ final class ActorClient: ObservableObject {
         }
     }
 
+    private func triggerDialCooldown() {
+        lastCallEndedAt = Date()
+        isDialCooldown = true
+        dialCooldownTask?.cancel()
+        dialCooldownTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self?.isDialCooldown = false
+            }
+        }
+    }
+
     func placeCall(_ rawNumber: String) {
         let cleaned = EmergencyGuard.sanitize(rawNumber)
         guard !cleaned.isEmpty else {
@@ -1037,12 +1093,26 @@ final class ActorClient: ObservableObject {
             errorBanner = "Waiting for your Actual phone to connect."
             return
         }
+        guard callState == .idle else {
+            return
+        }
+        let now = Date()
+        // Block accidental re-dial right after hanging up or duplicate double-taps
+        if now.timeIntervalSince(lastCallEndedAt) < 1.5 || isDialCooldown {
+            return
+        }
+        if cleaned == lastDialNumber && now.timeIntervalSince(lastDialAt) < 2.0 {
+            return
+        }
+        lastDialNumber = cleaned
+        lastDialAt = now
+
         let reqId = UUID().uuidString
         errorBanner = nil
         activeNumber = cleaned
         activeRequestId = reqId
         callDirection = "out"
-        callStartedAt = Date()
+        callStartedAt = now
         callDurationSec = 0
         callState = .dialing
         BackgroundKeepAlive.shared.pauseForCall()
@@ -1067,13 +1137,35 @@ final class ActorClient: ObservableObject {
             return
         }
         let reqId = UUID().uuidString
+        activeUssdRequestId = reqId
         ussdSession = UssdSessionState(
             code: code,
             status: "running",
-            message: "Running \(code) on SIM \(selectedSimSlot + 1)...",
+            message: "Waiting for carrier response on SIM \(selectedSimSlot + 1)... Carrier USSD has no cancel option while running. You can hide this and ignore its late result.",
             simSlot: selectedSimSlot,
-            requestId: reqId
+            requestId: reqId,
+            canCancel: false
         )
+        ussdTimeoutTask?.cancel()
+        ussdTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 35_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self,
+                      self.activeUssdRequestId == reqId,
+                      !self.cancelledUssdRequestIds.contains(reqId),
+                      self.ussdSession?.status == "running" else { return }
+                self.activeUssdRequestId = nil
+                self.ussdSession = UssdSessionState(
+                    code: code,
+                    status: "error",
+                    message: "No response from carrier after 35 seconds. You can safely close this.",
+                    simSlot: self.selectedSimSlot,
+                    requestId: reqId,
+                    canCancel: false
+                )
+            }
+        }
         sendEnvelope(
             SignalingEnvelope(
                 type: "USSD_REQUEST",
@@ -1086,6 +1178,24 @@ final class ActorClient: ObservableObject {
     }
 
     func dismissUssdDialog() {
+        let current = ussdSession
+        let reqId = current?.requestId ?? activeUssdRequestId
+        ussdTimeoutTask?.cancel()
+        ussdTimeoutTask = nil
+        if let reqId, !reqId.isEmpty {
+            cancelledUssdRequestIds.insert(reqId)
+            if current?.status == "running" {
+                sendEnvelope(
+                    SignalingEnvelope(
+                        type: "USSD_CANCEL",
+                        deviceId: deviceId,
+                        requestId: reqId,
+                        ussdCode: current?.code
+                    )
+                )
+            }
+        }
+        activeUssdRequestId = nil
         ussdSession = nil
     }
 
@@ -1121,8 +1231,10 @@ final class ActorClient: ObservableObject {
         speakerOn = false
         callDirection = "out"
         activeRequestId = nil
+        activeNumber = ""
         callState = .idle
         callDurationSec = 0
+        triggerDialCooldown()
         if isBound && keepAliveWhileLocked {
             BackgroundKeepAlive.shared.resumeAfterCall()
         }
@@ -1153,8 +1265,10 @@ final class ActorClient: ObservableObject {
         speakerOn = false
         callDirection = "out"
         activeRequestId = nil
+        activeNumber = ""
         callState = .idle
         callDurationSec = 0
+        triggerDialCooldown()
         if isBound && keepAliveWhileLocked {
             BackgroundKeepAlive.shared.resumeAfterCall()
         }
