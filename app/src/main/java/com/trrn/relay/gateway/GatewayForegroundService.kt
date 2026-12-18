@@ -8,6 +8,10 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -26,9 +30,11 @@ import com.trrn.relay.protocol.EmergencyGuard
 import com.trrn.relay.protocol.PairingPayload
 import com.trrn.relay.protocol.SignalingEnvelope
 import com.trrn.relay.protocol.SimSlotInfo
+import com.trrn.relay.protocol.SmsMessageEntry
 import com.trrn.relay.protocol.TrrnConstants
 import com.trrn.relay.protocol.TrrnJson
 import com.trrn.relay.protocol.UdpAudioCipher
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -92,6 +98,8 @@ class GatewayForegroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var simPollJob: Job? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val authenticatedClients = ConcurrentHashMap<WebSocket, String>()
     private var lastTerminalUdpAddress: InetSocketAddress? = null
@@ -162,6 +170,11 @@ class GatewayForegroundService : Service() {
 
     fun setStatusNote(note: String?) {
         _state.value = _state.value.copy(statusNote = note)
+    }
+
+    fun hangupActiveCall() {
+        TelecomStateRegistry.hangupActiveCall(this)
+        appendLog("Call ended from Actual phone.")
     }
 
     fun resetPairingAndPasscode() {
@@ -235,8 +248,39 @@ class GatewayForegroundService : Service() {
         startWebSocketServer()
         startUdpRelay()
         registerMdnsService(localIp, deviceId, primary?.carrier ?: "No SIM", halReport.halStatus.name)
+        registerNetworkCallback()
         observeTelecomAndSms()
         startSimSignalPolling()
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        connectivityManager = cm
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                serviceScope.launch {
+                    delay(800)
+                    val newIp = resolveLocalIpv4Address()
+                    if (newIp != _state.value.localIp) {
+                        _state.value = _state.value.copy(localIp = newIp)
+                        appendLog("Network changed — ready at $newIp")
+                        runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
+                        registerMdnsService(
+                            newIp,
+                            _state.value.deviceId,
+                            _state.value.simCarrier,
+                            _state.value.audioHalStatus
+                        )
+                        broadcastHostStatus()
+                    }
+                }
+            }
+        }
+        networkCallback = callback
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        runCatching { cm.registerNetworkCallback(req, callback) }
     }
 
     private fun startSimSignalPolling() {
@@ -509,6 +553,7 @@ class GatewayForegroundService : Service() {
         runCatching { wsServer?.stop(500) }
         runCatching { udpSocket?.close() }
         runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
+        runCatching { networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) } }
         runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
@@ -580,8 +625,58 @@ class GatewayForegroundService : Service() {
                 }
                 "HANGUP" -> {
                     if (!authenticatedClients.containsKey(conn)) return
-                    TelecomStateRegistry.hangupActiveCall()
-                    TelecomStateRegistry.forceState(CallState.ENDED)
+                    TelecomStateRegistry.hangupActiveCall(this@GatewayForegroundService)
+                    appendLog("Call ended from Actor phone.")
+                }
+                "SYNC_CONTACTS" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    serviceScope.launch {
+                        val contacts = ContactsSmsHelper.readContacts(this@GatewayForegroundService)
+                        if (conn.isOpen) {
+                            conn.send(TrrnJson.encode(SignalingEnvelope(type = "CONTACTS_DATA", contacts = contacts)))
+                        }
+                    }
+                }
+                "SYNC_SMS" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    serviceScope.launch {
+                        val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
+                        if (conn.isOpen) {
+                            conn.send(TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
+                        }
+                    }
+                }
+                "SEND_SMS" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val to = env.to.orEmpty()
+                    val body = env.body.orEmpty()
+                    val slot = (env.simSlot ?: 0).coerceIn(0, 1)
+                    if (to.isBlank() || body.isBlank()) return
+                    serviceScope.launch {
+                        val (ok, err) = ContactsSmsHelper.sendSms(this@GatewayForegroundService, to, body, slot)
+                        val msg = SmsMessageEntry(
+                            id = "out-${env.requestId ?: UUID.randomUUID()}",
+                            address = to,
+                            body = body,
+                            direction = "out",
+                            timestamp = System.currentTimeMillis(),
+                            simSlot = slot
+                        )
+                        appendLog(if (ok) "Sent text to $to via SIM ${slot + 1}" else "SMS send failed: $err")
+                        if (conn.isOpen) {
+                            conn.send(
+                                TrrnJson.encode(
+                                    SignalingEnvelope(
+                                        type = "SMS_SENT",
+                                        requestId = env.requestId,
+                                        success = ok,
+                                        message = err,
+                                        smsMessage = msg
+                                    )
+                                )
+                            )
+                        }
+                    }
                 }
                 "HEARTBEAT" -> {
                     conn.send(

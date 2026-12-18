@@ -207,7 +207,7 @@ export default function App() {
                   onRefreshChecks={sim.refreshActualChecks}
                   onUnpairPhones={sim.unpairPhones}
                   onSimulateSms={sim.simulateIncomingSms}
-                  onHangup={sim.hangupCall}
+                  onHangup={() => sim.hangupCall('actual')}
                   onSwitchRole={sim.resetOnboarding}
                 />
               </div>
@@ -238,10 +238,20 @@ export default function App() {
                   onToggleSpeaker={() => sim.setSpeakerOn(!sim.speakerOn)}
                   aecEnabled={sim.aecEnabled}
                   onToggleAec={sim.setAecEnabled}
+                  remoteHostAddress={sim.remoteHostAddress}
+                  onSaveRemoteHost={sim.saveRemoteHostAddress}
                   lastSms={sim.lastSms}
                   recents={sim.recents}
+                  contacts={sim.contacts}
+                  contactStatusNote={sim.contactStatusNote}
+                  getContactName={sim.getContactName}
+                  onAddContact={sim.addContact}
+                  onImportVcfText={sim.importContactsFromVcfText}
+                  onSyncActualContacts={sim.syncContactsFromActual}
+                  smsMessages={sim.smsMessages}
+                  onSendSms={sim.sendSms}
                   onDial={sim.dialNumber}
-                  onHangup={sim.hangupCall}
+                  onHangup={() => sim.hangupCall('actor')}
                   onSubmitPasscode={sim.submitPasscode}
                   onSearchAgain={sim.searchForActualPhone}
                   onUnpairPhones={sim.unpairPhones}
@@ -275,7 +285,7 @@ export default function App() {
                     onRefreshChecks={sim.refreshActualChecks}
                     onUnpairPhones={sim.unpairPhones}
                     onSimulateSms={sim.simulateIncomingSms}
-                    onHangup={sim.hangupCall}
+                    onHangup={() => sim.hangupCall('actual')}
                     onSwitchRole={sim.resetOnboarding}
                   />
                 </div>
@@ -304,10 +314,20 @@ export default function App() {
                     onToggleSpeaker={() => sim.setSpeakerOn(!sim.speakerOn)}
                     aecEnabled={sim.aecEnabled}
                     onToggleAec={sim.setAecEnabled}
+                    remoteHostAddress={sim.remoteHostAddress}
+                    onSaveRemoteHost={sim.saveRemoteHostAddress}
                     lastSms={sim.lastSms}
                     recents={sim.recents}
+                    contacts={sim.contacts}
+                    contactStatusNote={sim.contactStatusNote}
+                    getContactName={sim.getContactName}
+                    onAddContact={sim.addContact}
+                    onImportVcfText={sim.importContactsFromVcfText}
+                    onSyncActualContacts={sim.syncContactsFromActual}
+                    smsMessages={sim.smsMessages}
+                    onSendSms={sim.sendSms}
                     onDial={sim.dialNumber}
-                    onHangup={sim.hangupCall}
+                    onHangup={() => sim.hangupCall('actor')}
                     onSubmitPasscode={sim.submitPasscode}
                     onSearchAgain={sim.searchForActualPhone}
                     onUnpairPhones={sim.unpairPhones}

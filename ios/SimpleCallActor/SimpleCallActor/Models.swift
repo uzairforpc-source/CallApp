@@ -51,6 +51,21 @@ struct SimSlotInfo: Codable, Identifiable, Equatable {
     ]
 }
 
+struct ContactEntry: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let phone: String
+}
+
+struct SmsMessageEntry: Codable, Identifiable, Equatable {
+    let id: String
+    let address: String
+    let body: String
+    let direction: String // "in" or "out"
+    let timestamp: Int64
+    let simSlot: Int
+}
+
 struct RecentCallEntry: Codable, Identifiable, Equatable {
     let id: String
     let number: String
@@ -83,7 +98,13 @@ struct SignalingEnvelope: Codable {
     var seq: Int64? = nil
     var timestamp: Int64? = nil
     var from: String? = nil
+    var to: String? = nil
+    var body: String? = nil
     var preview: String? = nil
+    var success: Bool? = nil
+    var contacts: [ContactEntry]? = nil
+    var messages: [SmsMessageEntry]? = nil
+    var smsMessage: SmsMessageEntry? = nil
     var simReady: Bool? = nil
     var simCarrier: String? = nil
     var simSlots: [SimSlotInfo]? = nil

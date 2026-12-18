@@ -13,19 +13,25 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>SimpleCallActor</string>
+	<string>Phone</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.0</string>
+	<string>1.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>4</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>UIRequiresFullScreen</key>
+	<true/>
+	<key>UILaunchStoryboardName</key>
+	<string>LaunchScreen</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Allows Phone to send your voice to your paired Actual phone during calls.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Allows Phone to import and display your contacts for dialing and caller names.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Finds your paired Actual phone automatically on local Wi-Fi or Hotspot.</string>
+	<string>Finds your paired Actual phone automatically on Wi-Fi, Hotspot, or VPN.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_trrn._tcp</string>
@@ -39,8 +45,6 @@
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
-	<key>UILaunchScreen</key>
-	<dict/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

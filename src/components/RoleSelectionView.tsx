@@ -96,7 +96,7 @@ export function RoleSelectionView({ onSelectRole, onOpenLab }: RoleSelectionView
             download="SimpleCallActor-iOS-Source.zip"
             className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
-            iPhone Project (.zip)
+            iPhone Phone Project (v1.3.0 .zip)
           </a>
           <button
             type="button"

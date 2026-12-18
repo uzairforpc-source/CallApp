@@ -62,6 +62,23 @@ data class SimSlotInfo(
 )
 
 @Serializable
+data class ContactEntry(
+    val id: String,
+    val name: String,
+    val phone: String
+)
+
+@Serializable
+data class SmsMessageEntry(
+    val id: String,
+    val address: String,
+    val body: String,
+    val direction: String, // "in" or "out"
+    val timestamp: Long,
+    val simSlot: Int = 0
+)
+
+@Serializable
 data class PairingPayload(
     val deviceId: String,
     val deviceName: String,
@@ -149,7 +166,13 @@ data class SignalingEnvelope(
     val seq: Long? = null,
     val timestamp: Long? = null,
     val from: String? = null,
+    val to: String? = null,
+    val body: String? = null,
     val preview: String? = null,
+    val success: Boolean? = null,
+    val contacts: List<ContactEntry>? = null,
+    val messages: List<SmsMessageEntry>? = null,
+    val smsMessage: SmsMessageEntry? = null,
     val simReady: Boolean? = null,
     val simCarrier: String? = null,
     val simSlots: List<SimSlotInfo>? = null,

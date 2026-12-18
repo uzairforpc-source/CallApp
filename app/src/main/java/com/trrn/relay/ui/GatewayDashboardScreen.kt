@@ -89,6 +89,7 @@ fun GatewayDashboardScreen(
     onFixCheckItem: (SetupCheckItem) -> Unit,
     onRecheckAll: () -> Unit,
     onResetPairing: () -> Unit,
+    onHangupCall: () -> Unit,
     onSwitchRole: () -> Unit
 ) {
     var showSettings by remember { mutableStateOf(false) }
@@ -256,7 +257,7 @@ fun GatewayDashboardScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Color(0xFF475569)
                             )
-                            if (state.callState.name != "IDLE") {
+                            if (state.callState.name != "IDLE" && state.callState.name != "ENDED") {
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Text(
                                     text = "Current Call (SIM ${state.activeSimSlot + 1}): ${state.callState.name} ${state.activeNumber.orEmpty()}".trim(),
@@ -264,6 +265,13 @@ fun GatewayDashboardScreen(
                                     fontWeight = FontWeight.Medium,
                                     color = Color(0xFF0F172A)
                                 )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Button(
+                                    onClick = onHangupCall,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                                ) {
+                                    Text("End Call (Cuts Both Phones)")
+                                }
                             }
                         } else {
                             Text(

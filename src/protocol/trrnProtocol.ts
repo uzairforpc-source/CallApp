@@ -72,6 +72,21 @@ export interface HostStatusPayload {
   activeNumber: string | null;
 }
 
+export interface ContactEntry {
+  id: string;
+  name: string;
+  phone: string;
+}
+
+export interface SmsMessageEntry {
+  id: string;
+  address: string;
+  body: string;
+  direction: 'in' | 'out';
+  timestamp: number;
+  simSlot: number;
+}
+
 export type SignalingMessage =
   | {
       type: 'HELLO';
@@ -120,6 +135,7 @@ export type SignalingMessage =
       type: 'CALL_STATE';
       state: CallState;
       number: string;
+      simSlot?: number;
       reason?: string;
       timestamp: number;
     }
@@ -142,10 +158,41 @@ export type SignalingMessage =
       timestamp: number;
     }
   | {
+      type: 'SYNC_CONTACTS';
+      deviceId: string;
+    }
+  | {
+      type: 'CONTACTS_DATA';
+      contacts: ContactEntry[];
+    }
+  | {
+      type: 'SYNC_SMS';
+      deviceId: string;
+    }
+  | {
+      type: 'SMS_HISTORY';
+      messages: SmsMessageEntry[];
+    }
+  | {
+      type: 'SEND_SMS';
+      deviceId: string;
+      to: string;
+      body: string;
+      simSlot: number;
+      requestId: string;
+    }
+  | {
+      type: 'SMS_SENT';
+      message: SmsMessageEntry;
+      success: boolean;
+      error?: string;
+    }
+  | {
       type: 'SMS_RECEIVED';
       from: string;
       preview: string;
       timestamp: number;
+      simSlot?: number;
     }
   | {
       type: 'ERROR';

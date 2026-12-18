@@ -57,6 +57,9 @@ class MainActivity : ComponentActivity() {
                             add(Manifest.permission.READ_PHONE_STATE)
                             add(Manifest.permission.CALL_PHONE)
                             add(Manifest.permission.RECEIVE_SMS)
+                            add(Manifest.permission.READ_SMS)
+                            add(Manifest.permission.SEND_SMS)
+                            add(Manifest.permission.READ_CONTACTS)
                             add(Manifest.permission.READ_CALL_LOG)
                         }
                     }.toTypedArray()
@@ -131,6 +134,7 @@ class MainActivity : ComponentActivity() {
                                 gatewayService?.refreshChecklist()
                             },
                             onResetPairing = { gatewayService?.resetPairingAndPasscode() },
+                            onHangupCall = { gatewayService?.hangupActiveCall() },
                             onSwitchRole = {
                                 stopService(Intent(this@MainActivity, GatewayForegroundService::class.java))
                                 prefs.setSelectedRole(null)

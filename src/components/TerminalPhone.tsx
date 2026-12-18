@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Phone,
   PhoneOff,
@@ -13,12 +13,21 @@ import {
   Wifi,
   WifiOff,
   RefreshCw,
+  Users,
+  MessageSquare,
+  Send,
+  Upload,
+  Plus,
+  Search,
+  ArrowLeft,
 } from 'lucide-react';
 import {
   formatCallDuration,
   sanitizeDialInput,
   type CallState,
+  type ContactEntry,
   type SimSlotInfo,
+  type SmsMessageEntry,
 } from '../protocol/trrnProtocol';
 import type {
   NetworkMode,
@@ -35,8 +44,8 @@ interface TerminalPhoneProps {
   onSelectSim: (slotIndex: number) => void;
   dialInput: string;
   onChangeDialInput: (next: string) => void;
-  terminalTab: 'keypad' | 'recents' | 'settings';
-  onChangeTab: (tab: 'keypad' | 'recents' | 'settings') => void;
+  terminalTab: 'keypad' | 'recents' | 'contacts' | 'messages' | 'settings';
+  onChangeTab: (tab: 'keypad' | 'recents' | 'contacts' | 'messages' | 'settings') => void;
   connectionStatus: TerminalConnectionStatus;
   statusDetail: string;
   errorBanner: string | null;
@@ -50,8 +59,18 @@ interface TerminalPhoneProps {
   onToggleSpeaker: () => void;
   aecEnabled: boolean;
   onToggleAec: (enabled: boolean) => void;
+  remoteHostAddress: string;
+  onSaveRemoteHost: (next: string) => void;
   lastSms: { from: string; preview: string; time: string } | null;
   recents: RecentCallEntry[];
+  contacts: ContactEntry[];
+  contactStatusNote: string | null;
+  getContactName: (phone: string) => string | undefined;
+  onAddContact: (name: string, phone: string) => void;
+  onImportVcfText: (raw: string) => void;
+  onSyncActualContacts: () => void;
+  smsMessages: SmsMessageEntry[];
+  onSendSms: (to: string, body: string, slot?: number) => void;
   onDial: (overrideNumber?: string) => void;
   onHangup: () => void;
   onSubmitPasscode: (pin: string) => boolean;
@@ -75,8 +94,21 @@ const KEYPAD_KEYS = [
   { digit: '#', sub: '' },
 ];
 
+function matchKey(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
 export function TerminalPhone(props: TerminalPhoneProps) {
   const [passcodeInput, setPasscodeInput] = useState('');
+  const [contactSearch, setContactSearch] = useState('');
+  const [showAddContact, setShowAddContact] = useState(false);
+  const [newContactName, setNewContactName] = useState('');
+  const [newContactPhone, setNewContactPhone] = useState('');
+  const [selectedThreadAddr, setSelectedThreadAddr] = useState<string | null>(null);
+  const [smsDraft, setSmsDraft] = useState('');
+  const [remoteDraft, setRemoteDraft] = useState(props.remoteHostAddress);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const inCall =
     props.callState === 'DIALING' || props.callState === 'RINGING' || props.callState === 'ACTIVE';
@@ -106,7 +138,7 @@ export function TerminalPhone(props: TerminalPhoneProps) {
             )}
             <span className="truncate text-xs font-medium text-slate-700">{props.statusDetail}</span>
           </div>
-          <span className="shrink-0 text-[11px] font-medium text-slate-400">Actor</span>
+          <span className="shrink-0 text-[11px] font-medium text-slate-400">Phone</span>
         </div>
 
         <div className="flex min-h-[520px] flex-col justify-center px-6 py-8">
@@ -178,6 +210,29 @@ export function TerminalPhone(props: TerminalPhoneProps) {
 
   const selectedSim =
     props.simSlots.find((s) => s.slotIndex === props.selectedSimSlot) ?? props.simSlots[0];
+  const activeCallerName = props.getContactName(props.activeNumber);
+
+  const filteredContacts = props.contacts.filter((c) => {
+    const q = contactSearch.trim().toLowerCase();
+    if (!q) return true;
+    return c.name.toLowerCase().includes(q) || c.phone.includes(q);
+  });
+
+  const threads = (() => {
+    const byKey = new Map<string, SmsMessageEntry>();
+    for (const msg of props.smsMessages) {
+      const k = matchKey(msg.address) || msg.address;
+      const existing = byKey.get(k);
+      if (!existing || msg.timestamp >= existing.timestamp) {
+        byKey.set(k, msg);
+      }
+    }
+    return Array.from(byKey.values()).sort((a, b) => b.timestamp - a.timestamp);
+  })();
+
+  const activeThreadMessages = selectedThreadAddr
+    ? props.smsMessages.filter((m) => matchKey(m.address) === matchKey(selectedThreadAddr))
+    : [];
 
   return (
     <div
@@ -192,10 +247,7 @@ export function TerminalPhone(props: TerminalPhoneProps) {
       >
         <div className="flex items-center gap-1.5 min-w-0">
           {props.connectionStatus === 'CONNECTED' ? (
-            <Wifi
-              className={`h-3.5 w-3.5 shrink-0 ${inCall ? 'text-[#34C759]' : 'text-[#34C759]'}`}
-              aria-hidden="true"
-            />
+            <Wifi className="h-3.5 w-3.5 shrink-0 text-[#34C759]" aria-hidden="true" />
           ) : (
             <WifiOff
               className={`h-3.5 w-3.5 shrink-0 ${inCall ? 'text-amber-300' : 'text-amber-600'}`}
@@ -216,14 +268,23 @@ export function TerminalPhone(props: TerminalPhoneProps) {
             {props.statusDetail}
           </span>
         </div>
-        <span className="shrink-0 text-[11px] font-medium text-slate-400">iPhone Phone</span>
+        <span className="shrink-0 text-[11px] font-medium text-slate-400">Phone</span>
       </div>
 
-      {props.lastSms && !inCall && (
-        <div className="border-b border-slate-100 bg-slate-50 px-4 py-2 text-xs text-slate-700">
-          <span className="font-semibold text-slate-900">Message · {props.lastSms.from}:</span>{' '}
+      {props.lastSms && !inCall && props.terminalTab !== 'messages' && (
+        <button
+          type="button"
+          onClick={() => {
+            setSelectedThreadAddr(props.lastSms!.from);
+            props.onChangeTab('messages');
+          }}
+          className="border-b border-slate-100 bg-slate-50 px-4 py-2 text-left text-xs text-slate-700 hover:bg-slate-100"
+        >
+          <span className="font-semibold text-slate-900">
+            Message · {props.getContactName(props.lastSms.from) ?? props.lastSms.from}:
+          </span>{' '}
           <span>{props.lastSms.preview}</span>
-        </div>
+        </button>
       )}
 
       {props.errorBanner && (
@@ -246,8 +307,11 @@ export function TerminalPhone(props: TerminalPhoneProps) {
               {selectedSim ? `${selectedSim.label} · ${selectedSim.carrier}` : `SIM ${props.selectedSimSlot + 1}`}
             </p>
             <p className="mt-1.5 font-sans text-3xl font-normal tracking-tight tabular-nums">
-              {props.activeNumber}
+              {activeCallerName ?? props.activeNumber}
             </p>
+            {activeCallerName && (
+              <p className="mt-0.5 text-xs text-[#AEAEB2] tabular-nums">{props.activeNumber}</p>
+            )}
             <p className="mt-1.5 text-sm text-[#AEAEB2] tabular-nums">
               {props.callState === 'ACTIVE'
                 ? formatCallDuration(props.callDurationSec)
@@ -304,8 +368,8 @@ export function TerminalPhone(props: TerminalPhoneProps) {
         </div>
       ) : (
         <>
-          <div className="min-h-[504px] flex-1 px-5 py-3">
-            {props.terminalTab !== 'settings' && (
+          <div className="min-h-[520px] flex-1 px-4 py-3">
+            {props.terminalTab !== 'settings' && props.terminalTab !== 'messages' && (
               <div className="mb-3 grid grid-cols-2 gap-2" data-testid="actor-sim-selector">
                 {props.simSlots.map((sim) => {
                   const selected = sim.slotIndex === props.selectedSimSlot;
@@ -347,6 +411,11 @@ export function TerminalPhone(props: TerminalPhoneProps) {
             {props.terminalTab === 'keypad' && (
               <div className="flex h-full flex-col justify-between">
                 <div className="flex flex-col items-center pb-2">
+                  {props.dialInput && props.getContactName(props.dialInput) && (
+                    <p className="text-xs font-medium text-[#34C759]">
+                      {props.getContactName(props.dialInput)}
+                    </p>
+                  )}
                   <input
                     type="text"
                     aria-label="Phone number display"
@@ -414,45 +483,301 @@ export function TerminalPhone(props: TerminalPhoneProps) {
                   <p className="py-16 text-center text-xs text-slate-500">No recent calls yet.</p>
                 ) : (
                   <ul className="divide-y divide-slate-100">
-                    {props.recents.map((item) => (
-                      <li key={item.id} className="flex items-center justify-between py-2.5">
-                        <div>
-                          <p className="font-sans text-sm font-semibold text-slate-900 tabular-nums">
-                            {item.number}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            SIM {(item.simSlot ?? 0) + 1} · {formatCallDuration(item.durationSec)} · {item.timestamp}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            props.onSelectSim(item.simSlot ?? 0);
-                            props.onChangeDialInput(item.number);
-                            props.onDial(item.number);
-                          }}
-                          aria-label={`Redial ${item.number}`}
-                          className="flex h-10 w-10 items-center justify-center rounded-full text-[#34C759] hover:bg-emerald-50"
-                        >
-                          <Phone className="h-4 w-4" />
-                        </button>
-                      </li>
-                    ))}
+                    {props.recents.map((item) => {
+                      const cName = props.getContactName(item.number);
+                      return (
+                        <li key={item.id} className="flex items-center justify-between py-2.5">
+                          <div className="min-w-0 pr-2">
+                            <p className="truncate font-sans text-sm font-semibold text-slate-900 tabular-nums">
+                              {cName ?? item.number}
+                            </p>
+                            <p className="text-xs text-slate-500">
+                              {cName ? `${item.number} · ` : ''}SIM {(item.simSlot ?? 0) + 1} · {formatCallDuration(item.durationSec)} · {item.timestamp}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              props.onSelectSim(item.simSlot ?? 0);
+                              props.onChangeDialInput(item.number);
+                              props.onDial(item.number);
+                            }}
+                            aria-label={`Redial ${item.number}`}
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#34C759] hover:bg-emerald-50"
+                          >
+                            <Phone className="h-4 w-4" />
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>
             )}
 
-            {props.terminalTab === 'settings' && (
-              <div className="space-y-3.5 text-xs">
-                <h3 className="text-sm font-semibold text-slate-900">Settings</h3>
+            {props.terminalTab === 'contacts' && (
+              <div className="space-y-3" data-testid="actor-contacts-view">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-bold text-slate-900">Contacts</h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddContact((v) => !v)}
+                    aria-label="Add contact"
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#F2F2F7] px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-200"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Add</span>
+                  </button>
+                </div>
 
-                <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  <input
+                    type="text"
+                    value={contactSearch}
+                    onChange={(e) => setContactSearch(e.target.value)}
+                    placeholder="Search Contacts"
+                    aria-label="Search Contacts"
+                    className="w-full rounded-xl bg-[#F2F2F7] py-2 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-[#34C759]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".vcf,text/vcard"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        if (typeof reader.result === 'string') {
+                          props.onImportVcfText(reader.result);
+                        }
+                      };
+                      reader.readAsText(file);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white py-2 text-[11px] font-medium text-slate-800 hover:bg-slate-50"
+                  >
+                    <Upload className="h-3.5 w-3.5 text-[#34C759]" aria-hidden="true" />
+                    <span>Import (.vcf)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={props.onSyncActualContacts}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white py-2 text-[11px] font-medium text-slate-800 hover:bg-slate-50"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 text-[#34C759]" aria-hidden="true" />
+                    <span>Sync Actual</span>
+                  </button>
+                </div>
+
+                {props.contactStatusNote && (
+                  <p className="rounded-lg bg-emerald-50 px-3 py-1.5 text-[11px] text-emerald-800">
+                    {props.contactStatusNote}
+                  </p>
+                )}
+
+                {showAddContact && (
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <input
+                      type="text"
+                      value={newContactName}
+                      onChange={(e) => setNewContactName(e.target.value)}
+                      placeholder="Full Name"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none"
+                    />
+                    <input
+                      type="tel"
+                      value={newContactPhone}
+                      onChange={(e) => setNewContactPhone(e.target.value)}
+                      placeholder="Phone Number"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!newContactName.trim() || !newContactPhone.trim()) return;
+                        props.onAddContact(newContactName, newContactPhone);
+                        setNewContactName('');
+                        setNewContactPhone('');
+                        setShowAddContact(false);
+                      }}
+                      className="w-full rounded-lg bg-[#34C759] py-1.5 text-xs font-medium text-white hover:bg-emerald-600"
+                    >
+                      Save Contact
+                    </button>
+                  </div>
+                )}
+
+                <ul className="max-h-[300px] divide-y divide-slate-100 overflow-y-auto">
+                  {filteredContacts.map((c) => (
+                    <li key={c.id} className="flex items-center justify-between py-2.5">
+                      <div className="min-w-0 pr-2">
+                        <p className="truncate text-sm font-semibold text-slate-900">{c.name}</p>
+                        <p className="text-xs text-slate-500 tabular-nums">{c.phone}</p>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedThreadAddr(c.phone);
+                            props.onChangeTab('messages');
+                          }}
+                          aria-label={`Message ${c.name}`}
+                          className="flex h-8 w-8 items-center justify-center rounded-full text-sky-600 hover:bg-sky-50"
+                        >
+                          <MessageSquare className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            props.onChangeDialInput(c.phone);
+                            props.onDial(c.phone);
+                          }}
+                          aria-label={`Call ${c.name}`}
+                          className="flex h-8 w-8 items-center justify-center rounded-full text-[#34C759] hover:bg-emerald-50"
+                        >
+                          <Phone className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                  {filteredContacts.length === 0 && (
+                    <li className="py-10 text-center text-xs text-slate-500">No contacts found.</li>
+                  )}
+                </ul>
+              </div>
+            )}
+
+            {props.terminalTab === 'messages' && (
+              <div className="flex h-[495px] flex-col" data-testid="actor-messages-view">
+                {selectedThreadAddr ? (
+                  <>
+                    <div className="flex items-center gap-2 border-b border-slate-100 pb-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedThreadAddr(null)}
+                        aria-label="Back to messages"
+                        className="rounded-lg p-1 text-slate-600 hover:bg-slate-100"
+                      >
+                        <ArrowLeft className="h-4 w-4" />
+                      </button>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-bold text-slate-900">
+                          {props.getContactName(selectedThreadAddr) ?? selectedThreadAddr}
+                        </p>
+                        <p className="text-[10px] text-slate-500">
+                          Synced · Sending via SIM {props.selectedSimSlot + 1}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex-1 space-y-2 overflow-y-auto py-3">
+                      {activeThreadMessages.map((m) => (
+                        <div
+                          key={m.id}
+                          className={`flex flex-col ${m.direction === 'out' ? 'items-end' : 'items-start'}`}
+                        >
+                          <div
+                            className={`max-w-[82%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed ${
+                              m.direction === 'out'
+                                ? 'bg-[#34C759] text-white'
+                                : 'bg-[#F2F2F7] text-slate-900'
+                            }`}
+                          >
+                            {m.body}
+                          </div>
+                          <span className="mt-0.5 text-[10px] text-slate-400">
+                            {m.direction === 'out' ? 'Sent' : 'Received'} · SIM {m.simSlot + 1}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!smsDraft.trim()) return;
+                        props.onSendSms(selectedThreadAddr, smsDraft, props.selectedSimSlot);
+                        setSmsDraft('');
+                      }}
+                      className="flex items-center gap-2 border-t border-slate-100 pt-2"
+                    >
+                      <input
+                        type="text"
+                        value={smsDraft}
+                        onChange={(e) => setSmsDraft(e.target.value)}
+                        placeholder={`Message (SIM ${props.selectedSimSlot + 1})`}
+                        className="flex-1 rounded-full bg-[#F2F2F7] px-3.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Send message"
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#34C759] text-white hover:bg-emerald-600"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                      </button>
+                    </form>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between pb-2">
+                      <h3 className="text-base font-bold text-slate-900">Messages</h3>
+                      <span className="text-[11px] text-slate-500">Sent &amp; received synced</span>
+                    </div>
+                    <ul className="divide-y divide-slate-100 overflow-y-auto">
+                      {threads.map((t) => {
+                        const cName = props.getContactName(t.address);
+                        return (
+                          <li key={t.id}>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedThreadAddr(t.address)}
+                              className="flex w-full items-start justify-between gap-2 py-3 text-left hover:bg-slate-50"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <p className="truncate text-sm font-semibold text-slate-900">
+                                  {cName ?? t.address}
+                                </p>
+                                <p className="mt-0.5 line-clamp-2 text-xs text-slate-500">
+                                  {t.direction === 'out' ? 'You: ' : ''}
+                                  {t.body}
+                                </p>
+                              </div>
+                              <span className="shrink-0 text-[10px] font-medium text-slate-400">
+                                SIM {t.simSlot + 1}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                      {threads.length === 0 && (
+                        <li className="py-12 text-center text-xs text-slate-500">No messages synced yet.</li>
+                      )}
+                    </ul>
+                  </>
+                )}
+              </div>
+            )}
+
+            {props.terminalTab === 'settings' && (
+              <div className="space-y-3 text-xs">
+                <h3 className="text-base font-bold text-slate-900">Settings</h3>
+
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
                   <p className="font-semibold text-slate-900">Paired Actual Phone</p>
                   <p className="text-slate-600">
                     {props.connectionStatus === 'CONNECTED'
-                      ? 'Connected and ready for calls.'
-                      : 'Looking for your Actual phone on Wi-Fi or Hotspot.'}
+                      ? 'Connected and ready for calls & messages.'
+                      : 'Looking for your Actual phone on Wi-Fi, Hotspot, or VPN.'}
                   </p>
                   <button
                     type="button"
@@ -470,7 +795,29 @@ export function TerminalPhone(props: TerminalPhoneProps) {
                   </button>
                 </div>
 
-                <div className="flex items-center justify-between rounded-xl border border-slate-200 p-3.5">
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
+                  <p className="font-semibold text-slate-900">Auto-Reconnect Across Networks</p>
+                  <p className="text-[11px] leading-relaxed text-slate-500">
+                    Same Wi-Fi/Hotspot reconnects automatically. Across separate internet networks, add a Tailscale VPN
+                    IP or <span className="font-mono">wss://</span> relay URL:
+                  </p>
+                  <input
+                    type="text"
+                    value={remoteDraft}
+                    onChange={(e) => setRemoteDraft(e.target.value)}
+                    placeholder="Tailscale IP or wss://relay.example.com"
+                    className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => props.onSaveRemoteHost(remoteDraft)}
+                    className="w-full rounded-lg bg-[#34C759] py-1.5 font-medium text-white hover:bg-emerald-600"
+                  >
+                    Save Remote Host
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-slate-200 p-3">
                   <div>
                     <p className="font-semibold text-slate-900">Reduce Voice Echo</p>
                     <p className="text-[11px] text-slate-500">Helps stop hearing your own voice</p>
@@ -501,38 +848,35 @@ export function TerminalPhone(props: TerminalPhoneProps) {
 
           <nav
             aria-label="Phone sections"
-            className="grid grid-cols-3 border-t border-slate-200 bg-slate-50/90 py-1.5"
+            className="grid grid-cols-5 border-t border-slate-200 bg-[#F9F9FB] py-1"
           >
-            <button
-              type="button"
-              onClick={() => props.onChangeTab('keypad')}
-              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
-                props.terminalTab === 'keypad' ? 'text-emerald-700' : 'text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              <Grid3X3 className="h-4 w-4" aria-hidden="true" />
-              <span>Keypad</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => props.onChangeTab('recents')}
-              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
-                props.terminalTab === 'recents' ? 'text-emerald-700' : 'text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              <Clock className="h-4 w-4" aria-hidden="true" />
-              <span>Recents</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => props.onChangeTab('settings')}
-              className={`flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
-                props.terminalTab === 'settings' ? 'text-emerald-700' : 'text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              <Settings className="h-4 w-4" aria-hidden="true" />
-              <span>Settings</span>
-            </button>
+            {(
+              [
+                { id: 'recents', label: 'Recents', Icon: Clock },
+                { id: 'contacts', label: 'Contacts', Icon: Users },
+                { id: 'keypad', label: 'Keypad', Icon: Grid3X3 },
+                { id: 'messages', label: 'Messages', Icon: MessageSquare },
+                { id: 'settings', label: 'Settings', Icon: Settings },
+              ] as const
+            ).map(({ id, label, Icon }) => {
+              const active = props.terminalTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    if (id !== 'messages') setSelectedThreadAddr(null);
+                    props.onChangeTab(id);
+                  }}
+                  className={`flex min-h-[46px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium ${
+                    active ? 'text-[#34C759]' : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
           </nav>
         </>
       )}

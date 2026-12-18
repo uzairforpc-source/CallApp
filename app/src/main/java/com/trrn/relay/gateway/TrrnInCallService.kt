@@ -1,7 +1,11 @@
 package com.trrn.relay.gateway
 
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Build
 import android.telecom.Call
 import android.telecom.InCallService
+import android.telecom.TelecomManager
 import com.trrn.relay.protocol.CallState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,8 +38,27 @@ object TelecomStateRegistry {
         }
     }
 
-    fun hangupActiveCall() {
-        activeCall?.disconnect()
+    @SuppressLint("MissingPermission")
+    fun hangupActiveCall(context: Context? = null) {
+        val disconnectedViaInCall = runCatching {
+            val call = activeCall
+            if (call != null) {
+                call.disconnect()
+                activeCall = null
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+
+        if (!disconnectedViaInCall && context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                val tm = context.getSystemService(TelecomManager::class.java)
+                @Suppress("DEPRECATION")
+                tm?.endCall()
+            }
+        }
+        _callState.value = CallState.ENDED
     }
 
     fun forceState(state: CallState, number: String? = _activeNumber.value) {

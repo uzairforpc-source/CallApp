@@ -10,8 +10,10 @@ import {
   validateDialNumber,
   type AppRole,
   type CallState,
+  type ContactEntry,
   type DiscoveredGateway,
   type SimSlotInfo,
+  type SmsMessageEntry,
 } from '../protocol/trrnProtocol';
 
 export type WorkspaceView = 'onboarding' | 'lab' | 'gateway' | 'terminal' | 'docs';
@@ -48,8 +50,49 @@ export interface RecentCallEntry {
 const ROLE_STORAGE_KEY = 'simple_call_role';
 const BOUND_STORAGE_KEY = 'simple_call_bound';
 const PAIRED_IP_STORAGE_KEY = 'simple_call_host_ip';
+const REMOTE_HOST_STORAGE_KEY = 'simple_call_remote_host';
 const RECENTS_STORAGE_KEY = 'simple_call_recents';
+const CONTACTS_STORAGE_KEY = 'simple_call_contacts';
+const SMS_STORAGE_KEY = 'simple_call_sms';
 const SELECTED_SIM_STORAGE_KEY = 'simple_call_sim_slot';
+
+const INITIAL_CONTACTS: ContactEntry[] = [
+  { id: 'c-1', name: 'Alex Morgan', phone: '+14155550142' },
+  { id: 'c-2', name: 'Samira Patel', phone: '+14155550177' },
+  { id: 'c-3', name: 'Home Desk', phone: '+14155550199' },
+];
+
+const INITIAL_SMS: SmsMessageEntry[] = [
+  {
+    id: 'sms-seed-1',
+    address: '+14155550177',
+    body: 'Are we still meeting at 4 PM?',
+    direction: 'in',
+    timestamp: Date.now() - 1000 * 60 * 35,
+    simSlot: 0,
+  },
+  {
+    id: 'sms-seed-2',
+    address: '+14155550177',
+    body: 'Yes! Calling from SIM 1 when I leave.',
+    direction: 'out',
+    timestamp: Date.now() - 1000 * 60 * 30,
+    simSlot: 0,
+  },
+  {
+    id: 'sms-seed-3',
+    address: '+14155550142',
+    body: 'Thanks for the quick update.',
+    direction: 'in',
+    timestamp: Date.now() - 1000 * 60 * 120,
+    simSlot: 1,
+  },
+];
+
+function phoneMatchKey(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
 
 const INITIAL_SIM_SLOTS: SimSlotInfo[] = [
   {
@@ -129,6 +172,40 @@ function loadStoredSimSlot(): number {
     return parsed === 1 ? 1 : 0;
   } catch {
     return 0;
+  }
+}
+
+function loadStoredContacts(): ContactEntry[] {
+  try {
+    const raw = localStorage.getItem(CONTACTS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ContactEntry[];
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return INITIAL_CONTACTS;
+}
+
+function loadStoredSms(): SmsMessageEntry[] {
+  try {
+    const raw = localStorage.getItem(SMS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as SmsMessageEntry[];
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return INITIAL_SMS;
+}
+
+function loadStoredRemoteHost(): string {
+  try {
+    return localStorage.getItem(REMOTE_HOST_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
   }
 }
 
@@ -212,7 +289,7 @@ export function useTrrnSimulator() {
   const [callDurationSec, setCallDurationSec] = useState(0);
 
   const [dialInput, setDialInput] = useState('');
-  const [terminalTab, setTerminalTab] = useState<'keypad' | 'recents' | 'settings'>('keypad');
+  const [terminalTab, setTerminalTab] = useState<'keypad' | 'recents' | 'contacts' | 'messages' | 'settings'>('keypad');
   const [connectionStatus, setConnectionStatus] = useState<TerminalConnectionStatus>(() =>
     initialAutostart || loadStoredBound() ? 'CONNECTED' : 'FOUND_NEEDS_PASSCODE',
   );
@@ -232,9 +309,13 @@ export function useTrrnSimulator() {
       return '192.168.1.42';
     }
   });
+  const [remoteHostAddress, setRemoteHostAddress] = useState<string>(() => loadStoredRemoteHost());
   const [discoveredGateways, setDiscoveredGateways] = useState<DiscoveredGateway[]>([]);
   const [backoffAttempt, setBackoffAttempt] = useState(0);
   const [recents, setRecents] = useState<RecentCallEntry[]>(() => loadStoredRecents());
+  const [contacts, setContacts] = useState<ContactEntry[]>(() => loadStoredContacts());
+  const [smsMessages, setSmsMessages] = useState<SmsMessageEntry[]>(() => loadStoredSms());
+  const [contactStatusNote, setContactStatusNote] = useState<string | null>(null);
   const [lastSms, setLastSms] = useState<{ from: string; preview: string; time: string } | null>(null);
 
   const gatewayOnlineRef = useRef(true);
@@ -570,18 +651,148 @@ export function useTrrnSimulator() {
     ],
   );
 
-  const hangupCall = useCallback(() => {
+  const hangupCall = useCallback((source: 'actor' | 'actual' = 'actor') => {
     const endedNum = activeNumber;
     const duration = callDurationSec;
     clearCallTimers();
+    setMuted(false);
+    setSpeakerOn(false);
     setCallState('ENDED');
-    pushGatewayLog(`Call ended (${endedNum} · SIM ${selectedSimSlot + 1}, ${duration}s).`);
+    const who = source === 'actual' ? 'Actual phone (cut on Actor too)' : 'Actor phone (cut on Actual too)';
+    pushGatewayLog(`Call ended from ${who} — ${endedNum} · SIM ${selectedSimSlot + 1} (${duration}s).`);
     recordRecentCall(endedNum, selectedSimSlot, 'ENDED', duration);
     window.setTimeout(() => {
       setCallState('IDLE');
       setCallDurationSec(0);
-    }, 300);
+    }, 180);
   }, [activeNumber, callDurationSec, clearCallTimers, pushGatewayLog, recordRecentCall, selectedSimSlot]);
+
+  const getContactName = useCallback(
+    (phone: string) => {
+      const key = phoneMatchKey(phone);
+      if (!key) return undefined;
+      return contacts.find((c) => phoneMatchKey(c.phone) === key)?.name;
+    },
+    [contacts],
+  );
+
+  const persistContacts = useCallback((next: ContactEntry[]) => {
+    setContacts(next);
+    try {
+      localStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const mergeContacts = useCallback(
+    (incoming: ContactEntry[]) => {
+      const byKey = new Map<string, ContactEntry>();
+      contacts.forEach((c) => byKey.set(phoneMatchKey(c.phone) || c.id, c));
+      incoming.forEach((c) => {
+        const k = phoneMatchKey(c.phone);
+        if (k) byKey.set(k, c);
+      });
+      const sorted = Array.from(byKey.values()).sort((a, b) => a.name.localeCompare(b.name));
+      persistContacts(sorted);
+      return sorted.length;
+    },
+    [contacts, persistContacts],
+  );
+
+  const addContact = useCallback(
+    (name: string, phone: string) => {
+      const cleanName = name.trim();
+      const cleanPhone = sanitizeDialInput(phone);
+      if (!cleanName || !cleanPhone) return;
+      mergeContacts([{ id: `c-${Date.now()}`, name: cleanName, phone: cleanPhone }]);
+      setContactStatusNote(`Saved ${cleanName}.`);
+      pushGatewayLog(`Contact saved: ${cleanName}`);
+    },
+    [mergeContacts, pushGatewayLog],
+  );
+
+  const importContactsFromVcfText = useCallback(
+    (rawText: string) => {
+      const cards = rawText.split(/BEGIN:VCARD/i).slice(1);
+      const parsed: ContactEntry[] = [];
+      for (const card of cards) {
+        const fnMatch = card.match(/^FN[^:]*:(.+)$/im);
+        const telMatch = card.match(/^TEL[^:]*:(.+)$/im);
+        const name = fnMatch?.[1]?.trim() ?? '';
+        const phone = sanitizeDialInput(telMatch?.[1]?.trim() ?? '');
+        if (phone) {
+          parsed.push({
+            id: `vcf-${Date.now()}-${parsed.length}`,
+            name: name || phone,
+            phone,
+          });
+        }
+      }
+      if (parsed.length > 0) {
+        mergeContacts(parsed);
+        setContactStatusNote(`Imported ${parsed.length} contacts from file.`);
+        pushGatewayLog(`Imported ${parsed.length} contacts into Phone.`);
+      } else {
+        setContactStatusNote('No valid contacts found in .vcf file.');
+      }
+    },
+    [mergeContacts, pushGatewayLog],
+  );
+
+  const syncContactsFromActual = useCallback(() => {
+    const synced: ContactEntry[] = [
+      { id: 'act-1', name: 'Mom (SIM Host)', phone: '+14155550101' },
+      { id: 'act-2', name: 'Work Office', phone: '+14155550123' },
+    ];
+    mergeContacts(synced);
+    setContactStatusNote('Synced contacts from Actual phone.');
+    pushGatewayLog('Synced contacts between Actual and Actor phones.');
+  }, [mergeContacts, pushGatewayLog]);
+
+  const sendSms = useCallback(
+    (to: string, body: string, slotOverride?: number) => {
+      const cleaned = sanitizeDialInput(to);
+      const trimmed = body.trim();
+      if (!cleaned || !trimmed) return;
+      const slot = slotOverride ?? selectedSimSlot;
+      const entry: SmsMessageEntry = {
+        id: `out-${Date.now()}`,
+        address: cleaned,
+        body: trimmed,
+        direction: 'out',
+        timestamp: Date.now(),
+        simSlot: slot,
+      };
+      setSmsMessages((prev) => {
+        const next = [...prev, entry].sort((a, b) => a.timestamp - b.timestamp);
+        try {
+          localStorage.setItem(SMS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      pushGatewayLog(`Sent text to ${cleaned} via SIM ${slot + 1}.`);
+    },
+    [pushGatewayLog, selectedSimSlot],
+  );
+
+  const saveRemoteHostAddress = useCallback(
+    (next: string) => {
+      const trimmed = next.trim();
+      setRemoteHostAddress(trimmed);
+      try {
+        localStorage.setItem(REMOTE_HOST_STORAGE_KEY, trimmed);
+      } catch {
+        // ignore
+      }
+      if (trimmed) {
+        pushGatewayLog(`Saved Remote/VPN host (${trimmed}) for cross-network auto-reconnect.`);
+      }
+    },
+    [pushGatewayLog],
+  );
 
   const simulateNetworkDrop = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -597,7 +808,7 @@ export function useTrrnSimulator() {
     const delayMs = calculateBackoffMs(0, 1000, 30000, 0);
     setBackoffAttempt(1);
     setConnectionStatus('RECONNECTING');
-    setStatusDetail('Waiting for Wi-Fi or Hotspot...');
+    setStatusDetail('Waiting for Wi-Fi, Hotspot, or VPN...');
     pushGatewayLog(`Connection paused; waiting to reconnect in ${delayMs / 1000}s.`);
   }, [activeNumber, callDurationSec, callState, clearCallTimers, pushGatewayLog, recordRecentCall, selectedSimSlot]);
 
@@ -629,14 +840,31 @@ export function useTrrnSimulator() {
   }, [backoffAttempt, connectionStatus, gatewayOnline]);
 
   const simulateIncomingSms = useCallback(() => {
+    const entry: SmsMessageEntry = {
+      id: `in-${Date.now()}`,
+      address: '+14155550177',
+      body: 'Your verification code is 849201.',
+      direction: 'in',
+      timestamp: Date.now(),
+      simSlot: selectedSimSlot,
+    };
+    setSmsMessages((prev) => {
+      const next = [...prev, entry].sort((a, b) => a.timestamp - b.timestamp);
+      try {
+        localStorage.setItem(SMS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
     const sms = {
-      from: '+14155550177',
-      preview: 'Your code is 849201.',
+      from: entry.address,
+      preview: entry.body,
       time: nowTime(),
     };
     setLastSms(sms);
-    pushGatewayLog(`Text message from ${sms.from} shared with Actor phone.`);
-  }, [pushGatewayLog]);
+    pushGatewayLog(`Text message from ${sms.from} synced with Actor phone.`);
+  }, [pushGatewayLog, selectedSimSlot]);
 
   useEffect(() => {
     if (!simReady) {
@@ -739,8 +967,18 @@ export function useTrrnSimulator() {
     aecEnabled,
     setAecEnabled,
     savedGatewayIp,
+    remoteHostAddress,
+    saveRemoteHostAddress,
     discoveredGateways,
     recents,
+    contacts,
+    contactStatusNote,
+    getContactName,
+    addContact,
+    importContactsFromVcfText,
+    syncContactsFromActual,
+    smsMessages,
+    sendSms,
     lastSms,
 
     dialNumber,

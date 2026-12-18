@@ -1,6 +1,10 @@
 package com.trrn.relay.terminal
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -84,6 +88,8 @@ class TerminalClient(context: Context) {
     private var callTimerJob: Job? = null
     private var manualDisconnect = false
     private var heartbeatSeq = 0L
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val _state = MutableStateFlow(
         TerminalUiState(
@@ -100,6 +106,7 @@ class TerminalClient(context: Context) {
 
     fun autoConnect() {
         manualDisconnect = false
+        registerNetworkCallback()
         val savedIp = prefs.getSavedGatewayIp()
         val savedToken = prefs.getSavedTerminalToken()
 
@@ -113,6 +120,33 @@ class TerminalClient(context: Context) {
         } else {
             findActualPhoneOnWifiOrHotspot()
         }
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallback != null) return
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return
+        connectivityManager = cm
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (manualDisconnect) return
+                val status = _state.value.connectionStatus
+                if (status != ConnectionStatus.CONNECTED && status != ConnectionStatus.WRONG_PASSCODE) {
+                    scope.launch {
+                        delay(700)
+                        if (prefs.isActorBound()) {
+                            autoConnect()
+                        } else {
+                            findActualPhoneOnWifiOrHotspot()
+                        }
+                    }
+                }
+            }
+        }
+        networkCallback = callback
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        runCatching { cm.registerNetworkCallback(req, callback) }
     }
 
     fun findActualPhoneOnWifiOrHotspot() {
@@ -361,11 +395,20 @@ class TerminalClient(context: Context) {
             "CALL_STATE" -> {
                 val parsed = runCatching { CallState.valueOf(env.state.orEmpty()) }.getOrDefault(CallState.IDLE)
                 val number = env.number ?: _state.value.activeNumber
-                _state.value = _state.value.copy(callState = parsed, activeNumber = number)
                 if (parsed == CallState.ACTIVE) {
+                    _state.value = _state.value.copy(callState = parsed, activeNumber = number)
                     startCallTimer()
-                } else if (parsed == CallState.ENDED || parsed == CallState.FAILED) {
+                } else if (parsed == CallState.ENDED || parsed == CallState.FAILED || parsed == CallState.IDLE) {
+                    audioEngine.stop()
                     stopCallTimerAndRecord(number, parsed)
+                    _state.value = _state.value.copy(
+                        callState = CallState.IDLE,
+                        callDurationSec = 0,
+                        muted = false,
+                        speakerOn = false
+                    )
+                } else {
+                    _state.value = _state.value.copy(callState = parsed, activeNumber = number)
                 }
             }
             "AUDIO_START" -> {
@@ -521,6 +564,8 @@ class TerminalClient(context: Context) {
         heartbeatJob?.cancel()
         callTimerJob?.cancel()
         stopMdnsDiscovery()
+        runCatching { networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) } }
+        networkCallback = null
         audioEngine.stop()
         wsClient?.close()
     }

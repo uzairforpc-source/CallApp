@@ -67,22 +67,27 @@ export function ProjectDocsView() {
               <strong>SideStore</strong>.
             </li>
             <li>
-              It opens directly as a traditional iPhone Phone app with <strong>SIM 1 / SIM 2</strong> switcher and live
-              Android signal bars.
+              It installs as <strong>Phone</strong> with the classic green iPhone Phone icon, full-screen{' '}
+              <strong>iPhone 13 Pro Max</strong> layout (via <span className="font-mono">LaunchScreen.storyboard</span>{' '}
+              and <span className="font-mono">UIRequiresFullScreen</span>), <strong>Contacts</strong> (import from
+              iPhone or Actual phone), synced sent &amp; received <strong>Messages</strong>, simultaneous hangup, and{' '}
+              <strong>SIM 1 / SIM 2</strong> live signal bars.
             </li>
           </ol>
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-6">
-          <h2 className="text-base font-semibold text-slate-900">3. Testing Without Root (Important)</h2>
+          <h2 className="text-base font-semibold text-slate-900">3. Cross-Network &amp; Unrooted Testing</h2>
           <div className="mt-3 space-y-2.5 text-xs leading-relaxed text-slate-600">
             <p>
-              <strong>What works without root while open on screen:</strong> Auto-discovery over Wi-Fi/Hotspot, 6-digit
-              passcode pairing, switching SIM 1 / SIM 2, live mobile signal bars, dialing/ending calls, and SMS alerts.
+              <strong>Auto-reconnect across networks:</strong> Switching Wi-Fi or Hotspot reconnects automatically with
+              zero passcode. Across separate internet networks behind different routers, add a private VPN (like{' '}
+              <strong>Tailscale</strong>) on both phones and enter the Actual phone&apos;s VPN IP or a{' '}
+              <span className="font-mono">wss://</span> relay URL in Settings.
             </p>
             <p>
-              <strong>What still needs Root + Magisk:</strong> Carrying live two-way call voice audio (Android blocks
-              ordinary apps from reading call downlink/uplink audio) and staying alive reliably with the screen turned off.
+              <strong>Testing without root:</strong> Dialing, SIM 1/2 switching, signal bars, and SMS work while open on
+              screen; Root + Magisk are required for live two-way call voice audio and uninterrupted background operation.
             </p>
           </div>
         </div>
@@ -91,12 +96,11 @@ export function ProjectDocsView() {
       <div className="rounded-2xl border border-slate-200 bg-white p-6">
         <h2 className="text-base font-semibold text-slate-900">Dual-SIM &amp; Technical Summary</h2>
         <p className="mt-1 text-xs text-slate-500">
-          Android APK v1.2.0 targets <span className="font-mono">android-26</span> through{' '}
-          <span className="font-mono">android-34</span>, adds dual-SIM routing via{' '}
-          <span className="font-mono">TelecomManager</span> + live signal polling via{' '}
-          <span className="font-mono">SubscriptionManager</span>/<span className="font-mono">TelephonyManager</span>, and
-          interoperates directly with the native iPhone SwiftUI app over WebSocket <span className="font-mono">:47800</span>{' '}
-          and AES-GCM UDP <span className="font-mono">:47804</span>.
+          The Android app (<span className="font-mono">v1.2.0</span> prebuilt APK; source updated with Contacts, sent &amp;
+          received SMS sync, <span className="font-mono">ConnectivityManager</span> auto-reconnect, and simultaneous{' '}
+          <span className="font-mono">End Call</span>) interoperates directly with the updated{' '}
+          <span className="font-mono">v1.3.0</span> iPhone <strong>Phone</strong> SwiftUI project over WebSocket{' '}
+          <span className="font-mono">:47800</span> and AES-GCM UDP <span className="font-mono">:47804</span>.
         </p>
       </div>
     </section>

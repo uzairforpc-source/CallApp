@@ -7,6 +7,7 @@ struct SimpleCallActorApp: App {
     var body: some Scene {
         WindowGroup {
             ActorRootView(client: client)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .preferredColorScheme(client.isInCall ? .dark : .light)
         }
     }

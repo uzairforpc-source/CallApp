@@ -3,6 +3,7 @@ import Darwin
 import Network
 import AVFoundation
 import UIKit
+import Contacts
 
 @MainActor
 final class ActorClient: ObservableObject {
@@ -21,10 +22,14 @@ final class ActorClient: ObservableObject {
     @Published var simSlots: [SimSlotInfo] = SimSlotInfo.defaults
     @Published var selectedSimSlot: Int = 0
     @Published var recents: [RecentCallEntry] = []
+    @Published var contacts: [ContactEntry] = []
+    @Published var smsMessages: [SmsMessageEntry] = []
     @Published var lastSms: String? = nil
+    @Published var contactStatusMessage: String? = nil
 
     @Published var discoveredHostIp: String? = nil
     @Published var manualHostIp: String = ""
+    @Published var remoteHostAddress: String = ""
 
     var isInCall: Bool {
         callState == .dialing || callState == .ringing || callState == .active
@@ -34,21 +39,28 @@ final class ActorClient: ObservableObject {
     private var webSocketTask: URLSessionWebSocketTask?
     private let urlSession = URLSession(configuration: .default)
     private var browser: NWBrowser?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathSignature: String = ""
     private var heartbeatTask: Task<Void, Never>?
     private var durationTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var audioBridge: IosUdpAudioBridge?
     private var activeSessionToken: String?
+    private var activeHostAddress: String?
     private var reconnectAttempt: Int = 0
     private var pendingPasscode: String?
+    private var isManualUnpair: Bool = false
 
     private let defaults = UserDefaults.standard
     private enum Keys {
         static let deviceId = "actor_device_id"
         static let boundHostIp = "actor_bound_ip"
+        static let remoteHost = "actor_remote_host"
         static let boundToken = "actor_bound_token"
         static let isBound = "actor_is_bound"
         static let recents = "actor_recents_json"
+        static let contacts = "actor_contacts_json"
+        static let sms = "actor_sms_json"
         static let simSlot = "actor_selected_sim"
         static let aecEnabled = "actor_aec_enabled"
     }
@@ -64,6 +76,7 @@ final class ActorClient: ObservableObject {
 
         self.isBound = defaults.bool(forKey: Keys.isBound)
         self.discoveredHostIp = defaults.string(forKey: Keys.boundHostIp)
+        self.remoteHostAddress = defaults.string(forKey: Keys.remoteHost) ?? ""
         self.manualHostIp = self.discoveredHostIp ?? ""
         self.selectedSimSlot = defaults.integer(forKey: Keys.simSlot)
         if defaults.object(forKey: Keys.aecEnabled) != nil {
@@ -73,8 +86,25 @@ final class ActorClient: ObservableObject {
            let decoded = try? JSONDecoder().decode([RecentCallEntry].self, from: raw) {
             self.recents = decoded
         }
+        if let raw = defaults.data(forKey: Keys.contacts),
+           let decoded = try? JSONDecoder().decode([ContactEntry].self, from: raw) {
+            self.contacts = decoded
+        }
+        if let raw = defaults.data(forKey: Keys.sms),
+           let decoded = try? JSONDecoder().decode([SmsMessageEntry].self, from: raw) {
+            self.smsMessages = decoded
+        }
 
+        startNetworkPathMonitor()
         startDiscovery()
+    }
+
+    deinit {
+        pathMonitor?.cancel()
+        browser?.cancel()
+        heartbeatTask?.cancel()
+        durationTask?.cancel()
+        reconnectTask?.cancel()
     }
 
     func selectSimSlot(_ slot: Int) {
@@ -97,16 +127,216 @@ final class ActorClient: ObservableObject {
         defaults.set(enabled, forKey: Keys.aecEnabled)
     }
 
+    func saveRemoteHostAddress(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        remoteHostAddress = trimmed
+        defaults.set(trimmed, forKey: Keys.remoteHost)
+        if !trimmed.isEmpty {
+            startDiscovery()
+        }
+    }
+
+    // MARK: - Contacts & Caller ID Lookup
+
+    func contactName(for rawPhone: String) -> String? {
+        let needle = Self.phoneMatchKey(rawPhone)
+        guard !needle.isEmpty else { return nil }
+        return contacts.first { Self.phoneMatchKey($0.phone) == needle }?.name
+    }
+
+    func addContact(name: String, phone: String) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPhone = EmergencyGuard.sanitize(phone)
+        guard !cleanName.isEmpty, !cleanPhone.isEmpty else { return }
+        let entry = ContactEntry(id: UUID().uuidString, name: cleanName, phone: cleanPhone)
+        mergeContacts([entry])
+        contactStatusMessage = "Saved \(cleanName)."
+    }
+
+    func importFromiPhoneContacts() {
+        let store = CNContactStore()
+        store.requestAccess(for: .contacts) { [weak self] granted, error in
+            Task { @MainActor in
+                guard let self else { return }
+                if !granted || error != nil {
+                    self.contactStatusMessage = "Allow Contacts access in iPhone Settings to import."
+                    return
+                }
+                let keys: [CNKeyDescriptor] = [
+                    CNContactGivenNameKey as CNKeyDescriptor,
+                    CNContactFamilyNameKey as CNKeyDescriptor,
+                    CNContactOrganizationNameKey as CNKeyDescriptor,
+                    CNContactPhoneNumbersKey as CNKeyDescriptor
+                ]
+                var imported: [ContactEntry] = []
+                let request = CNContactFetchRequest(keysToFetch: keys)
+                do {
+                    try store.enumerateContacts(with: request) { cn, _ in
+                        let fullName = "\(cn.givenName) \(cn.familyName)".trimmingCharacters(in: .whitespaces)
+                        let displayName = fullName.isEmpty ? cn.organizationName.trimmingCharacters(in: .whitespaces) : fullName
+                        for number in cn.phoneNumbers {
+                            let phone = EmergencyGuard.sanitize(number.value.stringValue)
+                            if !phone.isEmpty {
+                                imported.append(
+                                    ContactEntry(
+                                        id: "\(cn.identifier)-\(phone)",
+                                        name: displayName.isEmpty ? phone : displayName,
+                                        phone: phone
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    self.mergeContacts(imported)
+                    self.contactStatusMessage = "Imported \(imported.count) numbers from iPhone."
+                } catch {
+                    self.contactStatusMessage = "Could not read iPhone contacts."
+                }
+            }
+        }
+    }
+
+    func importFromActualPhone() {
+        guard connectionState == .connected else {
+            contactStatusMessage = "Connect to your Actual phone first to import its contacts."
+            return
+        }
+        contactStatusMessage = "Requesting contacts from Actual phone..."
+        sendEnvelope(SignalingEnvelope(type: "SYNC_CONTACTS", deviceId: deviceId))
+    }
+
+    private func mergeContacts(_ incoming: [ContactEntry]) {
+        var byKey: [String: ContactEntry] = [:]
+        for existing in contacts {
+            let key = Self.phoneMatchKey(existing.phone)
+            if !key.isEmpty { byKey[key] = existing }
+        }
+        for item in incoming {
+            let key = Self.phoneMatchKey(item.phone)
+            if !key.isEmpty {
+                byKey[key] = item
+            }
+        }
+        let sorted = byKey.values.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        contacts = sorted
+        if let encoded = try? JSONEncoder().encode(contacts) {
+            defaults.set(encoded, forKey: Keys.contacts)
+        }
+    }
+
+    // MARK: - Synced SMS Messages (Sent & Received)
+
+    func syncMessages() {
+        guard connectionState == .connected else { return }
+        sendEnvelope(SignalingEnvelope(type: "SYNC_SMS", deviceId: deviceId))
+    }
+
+    func sendSms(to rawNumber: String, body: String, simSlot: Int? = nil) {
+        let cleaned = EmergencyGuard.sanitize(rawNumber)
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, !trimmedBody.isEmpty else { return }
+        guard connectionState == .connected else {
+            errorBanner = "Waiting for your Actual phone to send messages."
+            return
+        }
+        let slot = simSlot ?? selectedSimSlot
+        let reqId = UUID().uuidString
+        let optimistic = SmsMessageEntry(
+            id: "out-\(reqId)",
+            address: cleaned,
+            body: trimmedBody,
+            direction: "out",
+            timestamp: Int64(Date().timeIntervalSince1970 * 1000),
+            simSlot: slot
+        )
+        upsertSms(optimistic)
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "SEND_SMS",
+                deviceId: deviceId,
+                simSlot: slot,
+                requestId: reqId,
+                to: cleaned,
+                body: trimmedBody
+            )
+        )
+    }
+
+    private func upsertSms(_ entry: SmsMessageEntry) {
+        if let idx = smsMessages.firstIndex(where: { $0.id == entry.id }) {
+            smsMessages[idx] = entry
+        } else {
+            smsMessages.append(entry)
+        }
+        smsMessages.sort { $0.timestamp < $1.timestamp }
+        persistSms()
+    }
+
+    private func mergeSmsHistory(_ incoming: [SmsMessageEntry]) {
+        var byId: [String: SmsMessageEntry] = [:]
+        for item in smsMessages { byId[item.id] = item }
+        for item in incoming { byId[item.id] = item }
+        smsMessages = byId.values.sorted { $0.timestamp < $1.timestamp }
+        persistSms()
+    }
+
+    private func persistSms() {
+        let trimmed = Array(smsMessages.suffix(250))
+        if let encoded = try? JSONEncoder().encode(trimmed) {
+            defaults.set(encoded, forKey: Keys.sms)
+        }
+    }
+
+    // MARK: - Network Change Auto-Reconnect & Discovery
+
+    private func startNetworkPathMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let signature = "\(path.status)-\(path.availableInterfaces.map { $0.name }.sorted().joined(separator: ","))"
+            Task { @MainActor in
+                let changed = !self.lastPathSignature.isEmpty && signature != self.lastPathSignature
+                self.lastPathSignature = signature
+                if path.status == .satisfied && changed && !self.isManualUnpair {
+                    if self.isBound {
+                        self.connectionState = .reconnecting
+                        self.statusDetail = "Network changed — reconnecting..."
+                        self.startDiscovery()
+                    } else if self.connectionState == .disconnected {
+                        self.startDiscovery()
+                    }
+                }
+            }
+        }
+        self.pathMonitor = monitor
+        monitor.start(queue: DispatchQueue.global(qos: .utility))
+    }
+
     func startDiscovery() {
+        isManualUnpair = false
         errorBanner = nil
-        connectionState = .searching
-        statusDetail = "Looking for your Actual phone on Wi-Fi or Hotspot..."
+        if isBound {
+            connectionState = .reconnecting
+            statusDetail = "Reconnecting to your Actual phone..."
+        } else {
+            connectionState = .searching
+            statusDetail = "Looking for your Actual phone on Wi-Fi or Hotspot..."
+        }
         discoveredHostIp = defaults.string(forKey: Keys.boundHostIp)
+
+        // Immediately try Remote/VPN host (e.g., Tailscale IP or wss:// relay) if configured
+        let remote = remoteHostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remote.isEmpty, isBound, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty {
+            if remote.hasPrefix("ws://") || remote.hasPrefix("wss://") {
+                connectWebSocket(address: remote, pin: nil, token: token)
+            }
+        }
 
         stopBrowser()
         let descriptor = NWBrowser.Descriptor.bonjour(type: ActorConstants.mdnsServiceType, domain: "local.")
-        let params = NWParameters.tcp
-        let nwBrowser = NWBrowser(for: descriptor, using: params)
+        let nwBrowser = NWBrowser(for: descriptor, using: NWParameters.tcp)
         self.browser = nwBrowser
 
         nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
@@ -150,16 +380,18 @@ final class ActorClient: ObservableObject {
 
     private func probeCommonHostAddresses() async {
         var candidates: [String] = []
+        let remote = remoteHostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remote.isEmpty && !remote.hasPrefix("ws://") && !remote.hasPrefix("wss://") {
+            candidates.append(remote)
+        }
         if let saved = defaults.string(forKey: Keys.boundHostIp), !saved.isEmpty {
             candidates.append(saved)
         }
         if !manualHostIp.trimmingCharacters(in: .whitespaces).isEmpty {
             candidates.append(manualHostIp.trimmingCharacters(in: .whitespaces))
         }
-        // Standard Android Hotspot / iPhone Hotspot / common gateway router IPs
-        candidates.append(contentsOf: ["192.168.43.1", "192.168.49.1", "172.20.10.2", "172.20.10.3"])
+        candidates.append(contentsOf: ["192.168.43.1", "192.168.49.1", "172.20.10.2", "172.20.10.3", "192.168.137.1"])
 
-        // Probe local /24 subnet derived from iPhone's active en0 IP
         if let localIp = Self.getLocalWiFiAddress() {
             let parts = localIp.split(separator: ".")
             if parts.count == 4 {
@@ -198,19 +430,19 @@ final class ActorClient: ObservableObject {
             }
         }
 
-        if discoveredHostIp == nil && !isBound {
+        if connectionState != .connected && !isBound && discoveredHostIp == nil {
             connectionState = .disconnected
-            statusDetail = "Actual phone not found yet. Make sure both phones are on the same Wi-Fi or Hotspot."
+            statusDetail = "Actual phone not found yet. Share Wi-Fi/Hotspot or set a Remote/VPN host in Settings."
         }
     }
 
     private func handleHostFound(_ ip: String) {
-        if discoveredHostIp == ip && connectionState == .connected { return }
+        if activeHostAddress == ip && connectionState == .connected { return }
         discoveredHostIp = ip
         manualHostIp = ip
 
         if isBound, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty {
-            connectWebSocket(ip: ip, pin: nil, token: token)
+            connectWebSocket(address: ip, pin: nil, token: token)
         } else {
             connectionState = .foundNeedsPasscode
             statusDetail = "Found your Actual phone at \(ip)"
@@ -224,7 +456,7 @@ final class ActorClient: ObservableObject {
         discoveredHostIp = trimmed
         manualHostIp = trimmed
         if isBound, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty {
-            connectWebSocket(ip: trimmed, pin: nil, token: token)
+            connectWebSocket(address: trimmed, pin: nil, token: token)
         } else {
             connectionState = .foundNeedsPasscode
             statusDetail = "Ready to pair with \(trimmed)"
@@ -237,21 +469,33 @@ final class ActorClient: ObservableObject {
             errorBanner = "Enter the 6-digit passcode shown on your Actual phone."
             return
         }
-        guard let ip = discoveredHostIp ?? (manualHostIp.isEmpty ? nil : manualHostIp) else {
+        let target = discoveredHostIp
+            ?? (!manualHostIp.trimmingCharacters(in: .whitespaces).isEmpty ? manualHostIp.trimmingCharacters(in: .whitespaces) : nil)
+            ?? (!remoteHostAddress.trimmingCharacters(in: .whitespaces).isEmpty ? remoteHostAddress.trimmingCharacters(in: .whitespaces) : nil)
+
+        guard let address = target else {
             errorBanner = "Actual phone not found yet. Check Wi-Fi or Hotspot, or enter its IP."
             return
         }
         errorBanner = nil
-        connectWebSocket(ip: ip, pin: pin, token: nil)
+        connectWebSocket(address: address, pin: pin, token: nil)
     }
 
-    private func connectWebSocket(ip: String, pin: String?, token: String?) {
+    private func connectWebSocket(address: String, pin: String?, token: String?) {
         closeSocketOnly()
         pendingPasscode = pin
+        activeHostAddress = address
         connectionState = .connecting
         statusDetail = "Connecting to Actual phone..."
 
-        guard let url = URL(string: "ws://\(ip):\(ActorConstants.wsPort)") else {
+        let urlString: String
+        if address.hasPrefix("ws://") || address.hasPrefix("wss://") {
+            urlString = address
+        } else {
+            urlString = "ws://\(address):\(ActorConstants.wsPort)"
+        }
+
+        guard let url = URL(string: urlString) else {
             errorBanner = "Invalid Actual phone address."
             connectionState = .disconnected
             return
@@ -279,27 +523,27 @@ final class ActorClient: ObservableObject {
             )
         )
 
-        receiveLoop(task: task, hostIp: ip)
+        receiveLoop(task: task, hostAddress: address)
     }
 
-    private func receiveLoop(task: URLSessionWebSocketTask, hostIp: String) {
+    private func receiveLoop(task: URLSessionWebSocketTask, hostAddress: String) {
         task.receive { [weak self] result in
             guard let self else { return }
             Task { @MainActor in
                 switch result {
                 case .success(let message):
                     if case let .string(text) = message {
-                        self.handleIncomingText(text, hostIp: hostIp)
+                        self.handleIncomingText(text, hostAddress: hostAddress)
                     }
-                    self.receiveLoop(task: task, hostIp: hostIp)
+                    self.receiveLoop(task: task, hostAddress: hostAddress)
                 case .failure:
-                    self.handleSocketClosed(hostIp: hostIp)
+                    self.handleSocketClosed(hostAddress: hostAddress)
                 }
             }
         }
     }
 
-    private func handleIncomingText(_ text: String, hostIp: String) {
+    private func handleIncomingText(_ text: String, hostAddress: String) {
         guard let data = text.data(using: .utf8),
               let env = try? JSONDecoder().decode(SignalingEnvelope.self, from: data) else {
             return
@@ -311,14 +555,18 @@ final class ActorClient: ObservableObject {
             activeSessionToken = token
             pendingPasscode = nil
             defaults.set(true, forKey: Keys.isBound)
-            defaults.set(hostIp, forKey: Keys.boundHostIp)
+            defaults.set(hostAddress, forKey: Keys.boundHostIp)
             defaults.set(token, forKey: Keys.boundToken)
             isBound = true
+            discoveredHostIp = hostAddress
             reconnectAttempt = 0
             connectionState = .connected
             statusDetail = "Ready"
             errorBanner = nil
             startHeartbeat()
+            // Sync contacts and sent/received SMS automatically once connected
+            sendEnvelope(SignalingEnvelope(type: "SYNC_CONTACTS", deviceId: deviceId))
+            sendEnvelope(SignalingEnvelope(type: "SYNC_SMS", deviceId: deviceId))
 
         case "AUTH_ERROR":
             pendingPasscode = nil
@@ -354,13 +602,17 @@ final class ActorClient: ObservableObject {
         case "CALL_STATE":
             let nextState = RemoteCallState(rawValue: env.state ?? "IDLE") ?? .idle
             let prevState = callState
-            callState = nextState
+            if let slot = env.simSlot {
+                selectedSimSlot = slot
+            }
             if let num = env.number, !num.isEmpty {
                 activeNumber = num
             }
             if nextState == .active && prevState != .active {
+                callState = .active
                 startCallTimer()
             } else if nextState == .idle || nextState == .ended || nextState == .failed {
+                // Simultaneous disconnect: cut immediately when Actual/remote ends call
                 if !activeNumber.isEmpty && (prevState == .active || prevState == .dialing || prevState == .ringing) {
                     recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec)
                 }
@@ -369,22 +621,19 @@ final class ActorClient: ObservableObject {
                 audioBridge = nil
                 muted = false
                 speakerOn = false
+                callDurationSec = 0
+                callState = .idle
                 if nextState == .failed {
                     errorBanner = env.reason ?? "Call could not be completed."
                 }
-                Task {
-                    try? await Task.sleep(nanoseconds: 650_000_000)
-                    await MainActor.run {
-                        if self.callState == .ended || self.callState == .failed {
-                            self.callState = .idle
-                            self.callDurationSec = 0
-                        }
-                    }
-                }
+            } else {
+                callState = nextState
             }
 
         case "AUDIO_START":
-            if let token = activeSessionToken, let ip = discoveredHostIp {
+            if let token = activeSessionToken,
+               let ip = discoveredHostIp,
+               !ip.hasPrefix("ws://") && !ip.hasPrefix("wss://") {
                 let udpPort = UInt16(env.udpPort ?? Int(ActorConstants.udpPort))
                 audioBridge?.stop()
                 let bridge = IosUdpAudioBridge(hostIp: ip, port: udpPort, sessionToken: token, speakerOn: speakerOn, muted: muted)
@@ -396,28 +645,59 @@ final class ActorClient: ObservableObject {
             audioBridge?.stop()
             audioBridge = nil
 
+        case "CONTACTS_DATA":
+            let incoming = env.contacts ?? []
+            mergeContacts(incoming)
+            contactStatusMessage = "Synced \(incoming.count) contacts from Actual phone."
+
+        case "SMS_HISTORY":
+            mergeSmsHistory(env.messages ?? [])
+
+        case "SMS_SENT":
+            if let msg = env.smsMessage {
+                // Replace optimistic entry if requestId matches
+                smsMessages.removeAll { $0.id == "out-\(env.requestId ?? "")" }
+                upsertSms(msg)
+            }
+            if env.success == false {
+                errorBanner = env.error ?? "Message could not be sent."
+            }
+
         case "SMS_RECEIVED":
             let from = env.from ?? "Message"
-            let preview = env.preview ?? ""
-            lastSms = "\(from): \(preview)"
+            let body = env.preview ?? env.body ?? ""
+            let ts = env.timestamp ?? Int64(Date().timeIntervalSince1970 * 1000)
+            let slot = env.simSlot ?? selectedSimSlot
+            lastSms = "\(from): \(body)"
+            upsertSms(
+                SmsMessageEntry(
+                    id: "in-\(ts)-\(from)",
+                    address: from,
+                    body: body,
+                    direction: "in",
+                    timestamp: ts,
+                    simSlot: slot
+                )
+            )
 
         case "ERROR":
-            errorBanner = env.message ?? "Unable to place call."
+            errorBanner = env.message ?? "Unable to complete request."
 
         default:
             break
         }
     }
 
-    private func handleSocketClosed(hostIp: String) {
+    private func handleSocketClosed(hostAddress: String) {
         heartbeatTask?.cancel()
         audioBridge?.stop()
         audioBridge = nil
         if callState != .idle {
             stopCallTimer()
             callState = .idle
+            callDurationSec = 0
         }
-        guard isBound, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty else {
+        guard isBound, !isManualUnpair, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty else {
             if connectionState != .wrongPasscode {
                 connectionState = discoveredHostIp != nil ? .foundNeedsPasscode : .disconnected
             }
@@ -427,14 +707,19 @@ final class ActorClient: ObservableObject {
         connectionState = .reconnecting
         statusDetail = "Reconnecting to Actual phone..."
         reconnectAttempt += 1
-        let delaySec = min(15.0, pow(2.0, Double(min(reconnectAttempt, 4))))
+        let delaySec = min(12.0, pow(2.0, Double(min(reconnectAttempt, 3))))
         reconnectTask?.cancel()
         reconnectTask = Task {
             try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if self.isBound {
-                    self.connectWebSocket(ip: hostIp, pin: nil, token: token)
+                if self.isBound && !self.isManualUnpair {
+                    if self.reconnectAttempt % 2 == 0 {
+                        // Every other attempt, rediscover across LAN/Bonjour/VPN in case IP changed
+                        self.startDiscovery()
+                    } else {
+                        self.connectWebSocket(address: hostAddress, pin: nil, token: token)
+                    }
                 }
             }
         }
@@ -451,7 +736,7 @@ final class ActorClient: ObservableObject {
             return
         }
         guard connectionState == .connected else {
-            errorBanner = "Waiting for your Actual phone on Wi-Fi or Hotspot."
+            errorBanner = "Waiting for your Actual phone to connect."
             return
         }
         errorBanner = nil
@@ -470,6 +755,7 @@ final class ActorClient: ObservableObject {
     }
 
     func hangupCall() {
+        // Send HANGUP immediately so Actual cuts simultaneously, and cut local UI immediately
         sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: deviceId, reason: "user_hangup"))
         if !activeNumber.isEmpty {
             recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec)
@@ -477,11 +763,14 @@ final class ActorClient: ObservableObject {
         stopCallTimer()
         audioBridge?.stop()
         audioBridge = nil
+        muted = false
+        speakerOn = false
         callState = .idle
         callDurationSec = 0
     }
 
     func unpairPhones() {
+        isManualUnpair = true
         reconnectTask?.cancel()
         closeSocketOnly()
         defaults.set(false, forKey: Keys.isBound)
@@ -558,10 +847,15 @@ final class ActorClient: ObservableObject {
             durationSec: duration,
             timestamp: formatter.string(from: Date())
         )
-        recents = [entry] + recents.prefix(24)
+        recents = [entry] + recents.prefix(49)
         if let encoded = try? JSONEncoder().encode(recents) {
             defaults.set(encoded, forKey: Keys.recents)
         }
+    }
+
+    static func phoneMatchKey(_ raw: String) -> String {
+        let digits = raw.filter(\.isNumber)
+        return digits.count > 10 ? String(digits.suffix(10)) : digits
     }
 
     private static func cleanHostString(_ raw: String) -> String {
@@ -615,7 +909,7 @@ final class ActorClient: ObservableObject {
                 let addrFamily = interface.ifa_addr.pointee.sa_family
                 if addrFamily == UInt8(AF_INET) {
                     let name = String(cString: interface.ifa_name)
-                    if name == "en0" || name == "bridge100" {
+                    if name == "en0" || name == "bridge100" || name.hasPrefix("utun") {
                         var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                         getnameinfo(interface.ifa_addr, socklen_t(interface.ifa_addr.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST)
                         address = String(cString: hostname)

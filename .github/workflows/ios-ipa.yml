@@ -1,4 +1,4 @@
-name: Build iPhone Actor IPA (SideStore)
+name: Build iPhone Phone IPA (SideStore)
 
 on:
   push:
@@ -37,13 +37,17 @@ jobs:
         run: |
           rm -rf Payload SimpleCallActor-SideStore.ipa
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/SimpleCallActor.app Payload/
-          test -f Payload/SimpleCallActor.app/Info.plist
-          test -f Payload/SimpleCallActor.app/SimpleCallActor
+          APP_PATH="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$APP_PATH"
+          cp -R "$APP_PATH" Payload/
+          BUNDLE_NAME="$(basename "$APP_PATH")"
+          test -f "Payload/$BUNDLE_NAME/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "Payload/$BUNDLE_NAME/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "Payload/$BUNDLE_NAME/Info.plist"
           zip -r SimpleCallActor-SideStore.ipa Payload
 
       - name: Upload SideStore IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SimpleCallActor-SideStore-ipa
+          name: Phone-SideStore-ipa
           path: ios/SimpleCallActor/SimpleCallActor-SideStore.ipa
