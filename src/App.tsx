@@ -180,8 +180,48 @@ export default function App() {
                   <PhoneCall className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
                   <span>Place Test Call</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={sim.simulateIncomingCall}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                >
+                  <PhoneCall className="h-3.5 w-3.5 text-sky-600" aria-hidden="true" />
+                  <span>Test Incoming Call</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!sim.isBound) {
+                      sim.submitPasscode(sim.gatewayPin);
+                    }
+                    sim.setTerminalTab('keypad');
+                    sim.setDialInput('*123#');
+                    sim.dialNumber('*123#');
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                >
+                  <span>Test USSD (*123#)</span>
+                </button>
               </div>
             </div>
+
+            {sim.noticeBanner && (
+              <div
+                role="status"
+                className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900"
+              >
+                <span>{sim.noticeBanner}</span>
+                <button
+                  type="button"
+                  onClick={sim.dismissNotice}
+                  className="font-medium text-emerald-700 hover:underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
 
             {sim.view === 'gateway' && (
               <div className="mx-auto max-w-4xl">
@@ -230,8 +270,17 @@ export default function App() {
                   errorBanner={sim.terminalError}
                   onDismissError={() => sim.setTerminalError(null)}
                   callState={sim.callState}
+                  callDirection={sim.callDirection}
                   activeNumber={sim.activeNumber}
                   callDurationSec={sim.callDurationSec}
+                  ussdSession={sim.ussdSession}
+                  onDismissUssd={sim.dismissUssd}
+                  missedCallsCount={sim.missedCallsCount}
+                  onClearMissedBadge={sim.clearMissedBadge}
+                  unreadMessagesCount={sim.unreadMessagesCount}
+                  onClearUnreadBadge={sim.clearUnreadBadge}
+                  bluetoothWakeEnabled={sim.bluetoothWakeEnabled}
+                  onToggleBluetoothWake={sim.setBluetoothWakeEnabled}
                   muted={sim.muted}
                   onToggleMute={() => sim.setMuted(!sim.muted)}
                   speakerOn={sim.speakerOn}
@@ -240,7 +289,6 @@ export default function App() {
                   onToggleAec={sim.setAecEnabled}
                   remoteHostAddress={sim.remoteHostAddress}
                   onSaveRemoteHost={sim.saveRemoteHostAddress}
-                  lastSms={sim.lastSms}
                   recents={sim.recents}
                   contacts={sim.contacts}
                   contactStatusNote={sim.contactStatusNote}
@@ -250,7 +298,10 @@ export default function App() {
                   onSyncActualContacts={sim.syncContactsFromActual}
                   smsMessages={sim.smsMessages}
                   onSendSms={sim.sendSms}
+                  onRetrySms={sim.retrySms}
                   onDial={sim.dialNumber}
+                  onAnswerIncoming={sim.answerIncomingCall}
+                  onRejectIncoming={sim.rejectIncomingCall}
                   onHangup={() => sim.hangupCall('actor')}
                   onSubmitPasscode={sim.submitPasscode}
                   onSearchAgain={sim.searchForActualPhone}
@@ -306,8 +357,17 @@ export default function App() {
                     errorBanner={sim.terminalError}
                     onDismissError={() => sim.setTerminalError(null)}
                     callState={sim.callState}
+                    callDirection={sim.callDirection}
                     activeNumber={sim.activeNumber}
                     callDurationSec={sim.callDurationSec}
+                    ussdSession={sim.ussdSession}
+                    onDismissUssd={sim.dismissUssd}
+                    missedCallsCount={sim.missedCallsCount}
+                    onClearMissedBadge={sim.clearMissedBadge}
+                    unreadMessagesCount={sim.unreadMessagesCount}
+                    onClearUnreadBadge={sim.clearUnreadBadge}
+                    bluetoothWakeEnabled={sim.bluetoothWakeEnabled}
+                    onToggleBluetoothWake={sim.setBluetoothWakeEnabled}
                     muted={sim.muted}
                     onToggleMute={() => sim.setMuted(!sim.muted)}
                     speakerOn={sim.speakerOn}
@@ -316,7 +376,6 @@ export default function App() {
                     onToggleAec={sim.setAecEnabled}
                     remoteHostAddress={sim.remoteHostAddress}
                     onSaveRemoteHost={sim.saveRemoteHostAddress}
-                    lastSms={sim.lastSms}
                     recents={sim.recents}
                     contacts={sim.contacts}
                     contactStatusNote={sim.contactStatusNote}
@@ -326,7 +385,10 @@ export default function App() {
                     onSyncActualContacts={sim.syncContactsFromActual}
                     smsMessages={sim.smsMessages}
                     onSendSms={sim.sendSms}
+                    onRetrySms={sim.retrySms}
                     onDial={sim.dialNumber}
+                    onAnswerIncoming={sim.answerIncomingCall}
+                    onRejectIncoming={sim.rejectIncomingCall}
                     onHangup={() => sim.hangupCall('actor')}
                     onSubmitPasscode={sim.submitPasscode}
                     onSearchAgain={sim.searchForActualPhone}

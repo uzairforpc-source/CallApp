@@ -78,6 +78,22 @@ export interface ContactEntry {
   phone: string;
 }
 
+export type CallLogType = 'incoming' | 'outgoing' | 'missed' | 'rejected';
+
+export type SmsDeliveryStatus = 'sending' | 'sent' | 'failed';
+
+export type UssdStatus = 'running' | 'response' | 'error' | 'cancelled';
+
+export interface CallLogEntry {
+  id: string;
+  number: string;
+  simSlot: number;
+  callType: CallLogType;
+  durationSec: number;
+  timestampMs: number;
+  timestamp: string;
+}
+
 export interface SmsMessageEntry {
   id: string;
   address: string;
@@ -85,6 +101,9 @@ export interface SmsMessageEntry {
   direction: 'in' | 'out';
   timestamp: number;
   simSlot: number;
+  status?: SmsDeliveryStatus;
+  error?: string;
+  requestId?: string;
 }
 
 export type SignalingMessage =
@@ -129,6 +148,18 @@ export type SignalingMessage =
   | {
       type: 'HANGUP';
       deviceId: string;
+      requestId?: string;
+      reason?: string;
+    }
+  | {
+      type: 'ANSWER';
+      deviceId: string;
+      requestId?: string;
+    }
+  | {
+      type: 'REJECT';
+      deviceId: string;
+      requestId?: string;
       reason?: string;
     }
   | {
@@ -136,6 +167,8 @@ export type SignalingMessage =
       state: CallState;
       number: string;
       simSlot?: number;
+      direction?: 'in' | 'out';
+      requestId?: string;
       reason?: string;
       timestamp: number;
     }
@@ -195,6 +228,36 @@ export type SignalingMessage =
       simSlot?: number;
     }
   | {
+      type: 'SYNC_CALL_LOG';
+      deviceId: string;
+    }
+  | {
+      type: 'CALL_LOG_DATA';
+      callLogs: CallLogEntry[];
+    }
+  | {
+      type: 'USSD_REQUEST';
+      deviceId: string;
+      ussdCode: string;
+      simSlot: number;
+      requestId: string;
+    }
+  | {
+      type: 'USSD_STATE';
+      state: UssdStatus;
+      ussdCode: string;
+      message?: string;
+      simSlot?: number;
+      requestId?: string;
+    }
+  | {
+      type: 'BLE_WAKE';
+      deviceId: string;
+      deviceName?: string;
+      localIp?: string;
+      ssid?: string;
+    }
+  | {
       type: 'ERROR';
       code:
         | 'EMERGENCY_NUMBER_BLOCKED'
@@ -231,6 +294,11 @@ const EMERGENCY_NUMBERS = new Set([
 
 export function sanitizeDialInput(raw: string): string {
   return raw.replace(/[^\d+*#]/g, '');
+}
+
+export function isUssdCode(raw: string): boolean {
+  const cleaned = sanitizeDialInput(raw);
+  return cleaned.length >= 3 && /^[#*][\d*#]+#$/.test(cleaned);
 }
 
 export function isEmergencyNumber(raw: string): boolean {

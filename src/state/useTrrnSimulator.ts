@@ -6,14 +6,17 @@ import {
   TRRN_PROTOCOL_VERSION,
   TRRN_UDP_PORT,
   TRRN_WS_PORT,
+  isUssdCode,
   sanitizeDialInput,
   validateDialNumber,
   type AppRole,
+  type CallLogType,
   type CallState,
   type ContactEntry,
   type DiscoveredGateway,
   type SimSlotInfo,
   type SmsMessageEntry,
+  type UssdStatus,
 } from '../protocol/trrnProtocol';
 
 export type WorkspaceView = 'onboarding' | 'lab' | 'gateway' | 'terminal' | 'docs';
@@ -43,8 +46,17 @@ export interface RecentCallEntry {
   number: string;
   simSlot: number;
   state: CallState;
+  callType: CallLogType;
   durationSec: number;
+  timestampMs: number;
   timestamp: string;
+}
+
+export interface UssdSession {
+  code: string;
+  status: UssdStatus;
+  message: string;
+  simSlot: number;
 }
 
 const ROLE_STORAGE_KEY = 'simple_call_role';
@@ -146,7 +158,9 @@ function loadStoredRecents(): RecentCallEntry[] {
         number: entry.number ?? '',
         simSlot: typeof entry.simSlot === 'number' ? entry.simSlot : 0,
         state: entry.state ?? 'ENDED',
+        callType: entry.callType ?? 'outgoing',
         durationSec: entry.durationSec ?? 0,
+        timestampMs: entry.timestampMs ?? Date.now() - idx * 60_000,
         timestamp: entry.timestamp ?? '',
       }));
     }
@@ -155,12 +169,24 @@ function loadStoredRecents(): RecentCallEntry[] {
   }
   return [
     {
+      id: 'rec-seed-missed',
+      number: '+14155550177',
+      simSlot: 1,
+      state: 'ENDED',
+      callType: 'missed',
+      durationSec: 0,
+      timestampMs: Date.now() - 1000 * 60 * 18,
+      timestamp: '10:55',
+    },
+    {
       id: 'rec-seed-1',
       number: '+14155550142',
       simSlot: 0,
       state: 'ENDED',
+      callType: 'outgoing',
       durationSec: 84,
-      timestamp: '11:42:10',
+      timestampMs: Date.now() - 1000 * 60 * 65,
+      timestamp: '10:08',
     },
   ];
 }
@@ -285,8 +311,14 @@ export function useTrrnSimulator() {
   ]);
 
   const [callState, setCallState] = useState<CallState>('IDLE');
+  const [callDirection, setCallDirection] = useState<'in' | 'out'>('out');
   const [activeNumber, setActiveNumber] = useState('');
   const [callDurationSec, setCallDurationSec] = useState(0);
+  const [ussdSession, setUssdSession] = useState<UssdSession | null>(null);
+  const [missedCallsCount, setMissedCallsCount] = useState(1);
+  const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
+  const [bluetoothWakeEnabled, setBluetoothWakeEnabled] = useState(true);
+  const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
 
   const [dialInput, setDialInput] = useState('');
   const [terminalTab, setTerminalTab] = useState<'keypad' | 'recents' | 'contacts' | 'messages' | 'settings'>('keypad');
@@ -325,6 +357,9 @@ export function useTrrnSimulator() {
   const callTimersRef = useRef<number[]>([]);
   const durationIntervalRef = useRef<number | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const ussdTimerRef = useRef<number | null>(null);
+  const callStartedAtRef = useRef(0);
+  const lastHangupAtRef = useRef(0);
 
   const simReady = useMemo(
     () => actualChecks.find((c) => c.id === 'sim')?.ok ?? true,
@@ -374,7 +409,13 @@ export function useTrrnSimulator() {
   }, []);
 
   const recordRecentCall = useCallback(
-    (number: string, simSlot: number, finalState: CallState, duration: number) => {
+    (
+      number: string,
+      simSlot: number,
+      finalState: CallState,
+      duration: number,
+      callType: CallLogType = 'outgoing',
+    ) => {
       if (!number) return;
       setRecents((prev) => {
         const next: RecentCallEntry[] = [
@@ -383,10 +424,12 @@ export function useTrrnSimulator() {
             number,
             simSlot,
             state: finalState,
+            callType,
             durationSec: duration,
-            timestamp: nowTime(),
+            timestampMs: Date.now(),
+            timestamp: nowTime().slice(0, 5),
           },
-          ...prev.slice(0, 19),
+          ...prev.slice(0, 199),
         ];
         try {
           localStorage.setItem(RECENTS_STORAGE_KEY, JSON.stringify(next));
@@ -570,9 +613,54 @@ export function useTrrnSimulator() {
     }, 180);
   }, [gatewayId, gatewayIp, gatewayName, networkMode, simCarrier]);
 
+  const runUssd = useCallback(
+    (code: string) => {
+      if (!isBoundRef.current || connectionStatus !== 'CONNECTED' || !gatewayOnlineRef.current) {
+        setTerminalError(`Connect to your Actual phone to run ${code}.`);
+        return;
+      }
+      if (ussdTimerRef.current !== null) window.clearTimeout(ussdTimerRef.current);
+      setUssdSession({
+        code,
+        status: 'running',
+        message: `Running ${code} on SIM ${selectedSimSlot + 1}...`,
+        simSlot: selectedSimSlot,
+      });
+      pushGatewayLog(`Running USSD ${code} via SIM ${selectedSimSlot + 1}...`);
+      ussdTimerRef.current = window.setTimeout(() => {
+        const responseText =
+          code === '*#06#'
+            ? 'IMEI1: 358901234567890\nIMEI2: 358901234567891'
+            : `SIM ${selectedSimSlot + 1} balance: $18.40 valid until Jan 18. Data remaining: 12.4 GB.`;
+        setUssdSession({
+          code,
+          status: 'response',
+          message: responseText,
+          simSlot: selectedSimSlot,
+        });
+        setNoticeBanner(`USSD ${code} response received`);
+        pushGatewayLog(`USSD ${code} returned response to Actor phone.`);
+      }, 1500);
+    },
+    [connectionStatus, pushGatewayLog, selectedSimSlot],
+  );
+
+  const dismissUssd = useCallback(() => {
+    if (ussdTimerRef.current !== null) {
+      window.clearTimeout(ussdTimerRef.current);
+      ussdTimerRef.current = null;
+    }
+    setUssdSession(null);
+  }, []);
+
   const dialNumber = useCallback(
     (overrideNumber?: string) => {
       const target = sanitizeDialInput(overrideNumber ?? dialInput);
+      if (isUssdCode(target)) {
+        runUssd(target);
+        return;
+      }
+
       const validation = validateDialNumber(target);
       if (!validation.valid) {
         setTerminalError(
@@ -611,6 +699,8 @@ export function useTrrnSimulator() {
           ? 'Unrooted test call placed: dialing & SIM switching work while open, but call voice audio requires Root + Magisk Helper.'
           : null,
       );
+      callStartedAtRef.current = Date.now();
+      setCallDirection('out');
       setActiveNumber(validation.normalized);
       setCallDurationSec(0);
       setCallState('DIALING');
@@ -629,6 +719,7 @@ export function useTrrnSimulator() {
 
       const t2 = window.setTimeout(() => {
         setCallState('ACTIVE');
+        callStartedAtRef.current = Date.now();
         pushGatewayLog(`Call connected with ${validation.normalized} on ${simLabel}.`);
 
         let sec = 0;
@@ -646,26 +737,82 @@ export function useTrrnSimulator() {
       connectionStatus,
       dialInput,
       pushGatewayLog,
+      runUssd,
       selectedSimSlot,
       simReady,
     ],
   );
 
+  const simulateIncomingCall = useCallback(() => {
+    if (!gatewayOnlineRef.current || !isBoundRef.current) {
+      pushGatewayLog('Actual phone not connected to Actor — ringing normally on Actual phone.');
+      setNoticeBanner('Actual is disconnected, so calls ring normally on the SIM phone.');
+      return;
+    }
+    clearCallTimers();
+    callStartedAtRef.current = Date.now();
+    setCallDirection('in');
+    setActiveNumber('+14155550177');
+    setCallDurationSec(0);
+    setCallState('RINGING');
+    pushGatewayLog('Incoming call on SIM 1 forwarded to Actor phone.');
+  }, [clearCallTimers, pushGatewayLog]);
+
+  const answerIncomingCall = useCallback(() => {
+    clearCallTimers();
+    callStartedAtRef.current = Date.now();
+    setCallState('ACTIVE');
+    pushGatewayLog(`Incoming call answered on Actor phone (${activeNumber}).`);
+    let sec = 0;
+    durationIntervalRef.current = window.setInterval(() => {
+      sec += 1;
+      setCallDurationSec(sec);
+    }, 1000);
+  }, [activeNumber, clearCallTimers, pushGatewayLog]);
+
+  const rejectIncomingCall = useCallback(() => {
+    clearCallTimers();
+    setMuted(false);
+    setSpeakerOn(false);
+    setCallState('IDLE');
+    setCallDirection('out');
+    setCallDurationSec(0);
+    recordRecentCall(activeNumber, selectedSimSlot, 'ENDED', 0, 'rejected');
+    pushGatewayLog(`Incoming call declined on Actor phone (${activeNumber}).`);
+  }, [activeNumber, clearCallTimers, pushGatewayLog, recordRecentCall, selectedSimSlot]);
+
   const hangupCall = useCallback((source: 'actor' | 'actual' = 'actor') => {
+    const now = Date.now();
+    if (now - callStartedAtRef.current < 350 || now - lastHangupAtRef.current < 500) {
+      return;
+    }
+    lastHangupAtRef.current = now;
     const endedNum = activeNumber;
     const duration = callDurationSec;
+    const wasMissed = callDirection === 'in' && callState === 'RINGING';
     clearCallTimers();
     setMuted(false);
     setSpeakerOn(false);
     setCallState('ENDED');
     const who = source === 'actual' ? 'Actual phone (cut on Actor too)' : 'Actor phone (cut on Actual too)';
     pushGatewayLog(`Call ended from ${who} — ${endedNum} · SIM ${selectedSimSlot + 1} (${duration}s).`);
-    recordRecentCall(endedNum, selectedSimSlot, 'ENDED', duration);
+    recordRecentCall(
+      endedNum,
+      selectedSimSlot,
+      'ENDED',
+      duration,
+      wasMissed ? 'missed' : callDirection === 'in' ? 'incoming' : 'outgoing',
+    );
+    if (wasMissed) {
+      setMissedCallsCount((c) => c + 1);
+      setNoticeBanner(`Missed call from ${endedNum}`);
+    }
     window.setTimeout(() => {
       setCallState('IDLE');
+      setCallDirection('out');
       setCallDurationSec(0);
     }, 180);
-  }, [activeNumber, callDurationSec, clearCallTimers, pushGatewayLog, recordRecentCall, selectedSimSlot]);
+  }, [activeNumber, callDirection, callDurationSec, callState, clearCallTimers, pushGatewayLog, recordRecentCall, selectedSimSlot]);
 
   const getContactName = useCallback(
     (phone: string) => {
@@ -750,32 +897,54 @@ export function useTrrnSimulator() {
     pushGatewayLog('Synced contacts between Actual and Actor phones.');
   }, [mergeContacts, pushGatewayLog]);
 
+  const persistSmsList = useCallback((next: SmsMessageEntry[]) => {
+    try {
+      localStorage.setItem(SMS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const sendSms = useCallback(
-    (to: string, body: string, slotOverride?: number) => {
+    (to: string, body: string, slotOverride?: number, existingRequestId?: string) => {
       const cleaned = sanitizeDialInput(to);
       const trimmed = body.trim();
       if (!cleaned || !trimmed) return;
       const slot = slotOverride ?? selectedSimSlot;
+      const reqId = existingRequestId ?? `req-${Date.now()}`;
+      const online = gatewayOnlineRef.current && connectionStatus === 'CONNECTED';
       const entry: SmsMessageEntry = {
-        id: `out-${Date.now()}`,
+        id: `out-${reqId}`,
         address: cleaned,
         body: trimmed,
         direction: 'out',
         timestamp: Date.now(),
         simSlot: slot,
+        status: online ? 'sent' : 'failed',
+        error: online ? undefined : 'Offline — tap Retry when connected',
+        requestId: reqId,
       };
       setSmsMessages((prev) => {
-        const next = [...prev, entry].sort((a, b) => a.timestamp - b.timestamp);
-        try {
-          localStorage.setItem(SMS_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
+        const filtered = prev.filter((m) => m.id !== entry.id);
+        const next = [...filtered, entry].sort((a, b) => a.timestamp - b.timestamp);
+        persistSmsList(next);
         return next;
       });
-      pushGatewayLog(`Sent text to ${cleaned} via SIM ${slot + 1}.`);
+      if (!online) {
+        setNoticeBanner(`Message to ${cleaned} failed — Retry saved`);
+        pushGatewayLog(`SMS to ${cleaned} failed (offline). Marked for Retry on both sides.`);
+      } else {
+        pushGatewayLog(`Sent text to ${cleaned} via SIM ${slot + 1}.`);
+      }
     },
-    [pushGatewayLog, selectedSimSlot],
+    [connectionStatus, persistSmsList, pushGatewayLog, selectedSimSlot],
+  );
+
+  const retrySms = useCallback(
+    (entry: SmsMessageEntry) => {
+      sendSms(entry.address, entry.body, entry.simSlot, entry.requestId ?? entry.id.replace(/^out-/, ''));
+    },
+    [sendSms],
   );
 
   const saveRemoteHostAddress = useCallback(
@@ -863,8 +1032,10 @@ export function useTrrnSimulator() {
       time: nowTime(),
     };
     setLastSms(sms);
+    setUnreadMessagesCount((c) => c + 1);
+    setNoticeBanner(`New message from ${getContactName(entry.address) ?? entry.address}`);
     pushGatewayLog(`Text message from ${sms.from} synced with Actor phone.`);
-  }, [pushGatewayLog, selectedSimSlot]);
+  }, [getContactName, pushGatewayLog, selectedSimSlot]);
 
   useEffect(() => {
     if (!simReady) {
@@ -949,8 +1120,19 @@ export function useTrrnSimulator() {
     simulateIncomingSms,
 
     callState,
+    callDirection,
     activeNumber,
     callDurationSec,
+    ussdSession,
+    dismissUssd,
+    missedCallsCount,
+    clearMissedBadge: () => setMissedCallsCount(0),
+    unreadMessagesCount,
+    clearUnreadBadge: () => setUnreadMessagesCount(0),
+    bluetoothWakeEnabled,
+    setBluetoothWakeEnabled,
+    noticeBanner,
+    dismissNotice: () => setNoticeBanner(null),
 
     dialInput,
     setDialInput,
@@ -979,9 +1161,14 @@ export function useTrrnSimulator() {
     syncContactsFromActual,
     smsMessages,
     sendSms,
+    retrySms,
     lastSms,
 
     dialNumber,
+    runUssd,
+    simulateIncomingCall,
+    answerIncomingCall,
+    rejectIncomingCall,
     hangupCall,
     searchForActualPhone,
     simulateNetworkDrop,

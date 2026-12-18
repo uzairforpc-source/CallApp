@@ -69,13 +69,27 @@ data class ContactEntry(
 )
 
 @Serializable
+data class CallLogEntry(
+    val id: String,
+    val number: String,
+    val simSlot: Int = 0,
+    val callType: String = "outgoing", // "incoming", "outgoing", "missed", "rejected"
+    val durationSec: Int = 0,
+    val timestampMs: Long = 0L,
+    val timestamp: String = ""
+)
+
+@Serializable
 data class SmsMessageEntry(
     val id: String,
     val address: String,
     val body: String,
     val direction: String, // "in" or "out"
     val timestamp: Long,
-    val simSlot: Int = 0
+    val simSlot: Int = 0,
+    val status: String = "sent", // "sending", "sent", "failed"
+    val error: String? = null,
+    val requestId: String? = null
 )
 
 @Serializable
@@ -173,6 +187,10 @@ data class SignalingEnvelope(
     val contacts: List<ContactEntry>? = null,
     val messages: List<SmsMessageEntry>? = null,
     val smsMessage: SmsMessageEntry? = null,
+    val callLogs: List<CallLogEntry>? = null,
+    val direction: String? = null, // "in" or "out"
+    val ussdCode: String? = null,
+    val ssid: String? = null,
     val simReady: Boolean? = null,
     val simCarrier: String? = null,
     val simSlots: List<SimSlotInfo>? = null,
@@ -206,6 +224,11 @@ object EmergencyGuard {
     )
 
     fun sanitize(raw: String): String = raw.replace(Regex("[^\\d+*#]"), "")
+
+    fun isUssdCode(raw: String): Boolean {
+        val cleaned = sanitize(raw)
+        return cleaned.length >= 3 && Regex("^[#*][\\d*#]+#$").matches(cleaned)
+    }
 
     fun isEmergencyNumber(raw: String): Boolean {
         val digits = raw.replace(Regex("[^\\d]"), "")

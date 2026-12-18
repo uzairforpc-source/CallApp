@@ -3,18 +3,22 @@ package com.trrn.relay.gateway
 import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
+import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.telephony.SmsManager
 import android.telephony.SubscriptionManager
+import com.trrn.relay.protocol.CallLogEntry
 import com.trrn.relay.protocol.ContactEntry
 import com.trrn.relay.protocol.SmsMessageEntry
+import java.text.DateFormat
+import java.util.Date
 import java.util.UUID
 
 object ContactsSmsHelper {
 
     @SuppressLint("MissingPermission")
-    fun readContacts(context: Context, limit: Int = 500): List<ContactEntry> {
+    fun readContacts(context: Context, limit: Int = 5000): List<ContactEntry> {
         val result = linkedMapOf<String, ContactEntry>()
         runCatching {
             val projection = arrayOf(
@@ -49,7 +53,7 @@ object ContactsSmsHelper {
     }
 
     @SuppressLint("MissingPermission")
-    fun readSmsHistory(context: Context, limit: Int = 120): List<SmsMessageEntry> {
+    fun readSmsHistory(context: Context, limit: Int = 2000): List<SmsMessageEntry> {
         val messages = mutableListOf<SmsMessageEntry>()
         runCatching {
             val projection = arrayOf(
@@ -137,5 +141,69 @@ object ContactsSmsHelper {
         }.getOrElse { err ->
             false to (err.message ?: "Failed to send SMS")
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun readCallLog(context: Context, limit: Int = 500): List<CallLogEntry> {
+        val entries = mutableListOf<CallLogEntry>()
+        runCatching {
+            val projection = arrayOf(
+                CallLog.Calls._ID,
+                CallLog.Calls.NUMBER,
+                CallLog.Calls.TYPE,
+                CallLog.Calls.DURATION,
+                CallLog.Calls.DATE,
+                CallLog.Calls.PHONE_ACCOUNT_ID
+            )
+            val formatter = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+            val slotByAccountId = runCatching {
+                val sm = context.getSystemService(SubscriptionManager::class.java)
+                sm?.activeSubscriptionInfoList.orEmpty().associate { it.iccId.orEmpty() to it.simSlotIndex }
+            }.getOrDefault(emptyMap())
+
+            context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${CallLog.Calls.DATE} DESC"
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(CallLog.Calls._ID)
+                val numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER)
+                val typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE)
+                val durIdx = cursor.getColumnIndex(CallLog.Calls.DURATION)
+                val dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE)
+                val acctIdx = cursor.getColumnIndex(CallLog.Calls.PHONE_ACCOUNT_ID)
+
+                while (cursor.moveToNext() && entries.size < limit) {
+                    val number = if (numIdx >= 0) cursor.getString(numIdx).orEmpty() else ""
+                    if (number.isBlank()) continue
+                    val rawType = if (typeIdx >= 0) cursor.getInt(typeIdx) else CallLog.Calls.OUTGOING_TYPE
+                    val callType = when (rawType) {
+                        CallLog.Calls.INCOMING_TYPE -> "incoming"
+                        CallLog.Calls.MISSED_TYPE -> "missed"
+                        CallLog.Calls.REJECTED_TYPE, CallLog.Calls.BLOCKED_TYPE -> "rejected"
+                        else -> "outgoing"
+                    }
+                    val duration = if (durIdx >= 0) cursor.getInt(durIdx) else 0
+                    val dateMs = if (dateIdx >= 0) cursor.getLong(dateIdx) else System.currentTimeMillis()
+                    val acct = if (acctIdx >= 0) cursor.getString(acctIdx).orEmpty() else ""
+                    val simSlot = slotByAccountId.entries.firstOrNull { it.key.isNotEmpty() && acct.contains(it.key) }?.value ?: 0
+                    val id = if (idIdx >= 0) "log-${cursor.getString(idIdx)}" else "log-$dateMs-$number"
+                    entries.add(
+                        CallLogEntry(
+                            id = id,
+                            number = number,
+                            simSlot = simSlot,
+                            callType = callType,
+                            durationSec = duration,
+                            timestampMs = dateMs,
+                            timestamp = formatter.format(Date(dateMs))
+                        )
+                    )
+                }
+            }
+        }
+        return entries
     }
 }

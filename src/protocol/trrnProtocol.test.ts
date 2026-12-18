@@ -9,6 +9,7 @@ import {
   formatCallDuration,
   generatePairingPin,
   isEmergencyNumber,
+  isUssdCode,
   parsePairingUri,
   resolveDiscoveryTarget,
   TRRN_PROTOCOL_VERSION,
@@ -126,4 +127,14 @@ test('call duration formatter and HAL diagnostics behave as expected', () => {
   const diag = describeAudioHalStatus('UNSUPPORTED_TELEPHONY_SINK');
   assert.equal(diag.canCaptureCall, true);
   assert.equal(diag.canInjectTelephony, false);
+});
+
+test('USSD code detection distinguishes carrier codes from regular phone numbers', () => {
+  assert.equal(isUssdCode('*123#'), true);
+  assert.equal(isUssdCode('*#06#'), true);
+  assert.equal(isUssdCode('*100*1#'), true);
+  assert.equal(isUssdCode('#31#'), true);
+  assert.equal(isUssdCode('+14155550199'), false);
+  assert.equal(isUssdCode('911'), false);
+  assert.equal(isUssdCode('*1'), false);
 });

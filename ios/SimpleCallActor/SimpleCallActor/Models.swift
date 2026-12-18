@@ -64,6 +64,9 @@ struct SmsMessageEntry: Codable, Identifiable, Equatable {
     let direction: String // "in" or "out"
     let timestamp: Int64
     let simSlot: Int
+    var status: String? = "sent" // "sending", "sent", "failed"
+    var error: String? = nil
+    var requestId: String? = nil
 }
 
 struct RecentCallEntry: Codable, Identifiable, Equatable {
@@ -72,6 +75,16 @@ struct RecentCallEntry: Codable, Identifiable, Equatable {
     let simSlot: Int
     let durationSec: Int
     let timestamp: String
+    var callType: String? = "outgoing" // "incoming", "outgoing", "missed", "rejected"
+    var timestampMs: Int64? = nil
+}
+
+struct UssdSessionState: Equatable {
+    let code: String
+    let status: String // "running", "response", "error", "cancelled"
+    let message: String
+    let simSlot: Int
+    let requestId: String?
 }
 
 struct SignalingEnvelope: Codable {
@@ -105,6 +118,10 @@ struct SignalingEnvelope: Codable {
     var contacts: [ContactEntry]? = nil
     var messages: [SmsMessageEntry]? = nil
     var smsMessage: SmsMessageEntry? = nil
+    var callLogs: [RecentCallEntry]? = nil
+    var direction: String? = nil // "in" or "out"
+    var ussdCode: String? = nil
+    var ssid: String? = nil
     var simReady: Bool? = nil
     var simCarrier: String? = nil
     var simSlots: [SimSlotInfo]? = nil
@@ -128,6 +145,15 @@ enum EmergencyGuard {
 
     static func sanitize(_ raw: String) -> String {
         raw.filter { "0123456789+*#".contains($0) }
+    }
+
+    static func isUssdCode(_ raw: String) -> Bool {
+        let cleaned = sanitize(raw)
+        guard cleaned.count >= 3 else { return false }
+        guard let first = cleaned.first, (first == "*" || first == "#"), cleaned.last == "#" else {
+            return false
+        }
+        return true
     }
 
     static func isEmergencyNumber(_ raw: String) -> Bool {

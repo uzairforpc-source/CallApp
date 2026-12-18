@@ -14,19 +14,26 @@ final class ActorClient: ObservableObject {
     @Published var errorBanner: String? = nil
 
     @Published var callState: RemoteCallState = .idle
+    @Published var callDirection: String = "out" // "in" or "out"
     @Published var activeNumber: String = ""
     @Published var callDurationSec: Int = 0
     @Published var muted: Bool = false
     @Published var speakerOn: Bool = false
     @Published var aecEnabled: Bool = true
+    @Published var ussdSession: UssdSessionState? = nil
 
     @Published var simSlots: [SimSlotInfo] = SimSlotInfo.defaults
     @Published var selectedSimSlot: Int = 0
     @Published var recents: [RecentCallEntry] = []
     @Published var contacts: [ContactEntry] = []
     @Published var smsMessages: [SmsMessageEntry] = []
-    @Published var lastSms: String? = nil
     @Published var contactStatusMessage: String? = nil
+    @Published var unreadMessagesCount: Int = 0
+    @Published var missedCallsCount: Int = 0
+    @Published var requestedTab: Int? = nil
+
+    @Published var bluetoothWakeEnabled: Bool = true
+    @Published var bluetoothStatusText: String = "Bluetooth Auto-Wake ready."
 
     @Published var discoveredHostIp: String? = nil
     @Published var manualHostIp: String = ""
@@ -36,6 +43,10 @@ final class ActorClient: ObservableObject {
         callState == .dialing || callState == .ringing || callState == .active
     }
 
+    var isIncomingRinging: Bool {
+        callState == .ringing && callDirection == "in"
+    }
+
     private let deviceId: String
     private var webSocketTask: URLSessionWebSocketTask?
     private let urlSession = URLSession(configuration: .default)
@@ -43,11 +54,16 @@ final class ActorClient: ObservableObject {
     private var pathMonitor: NWPathMonitor?
     private var lastPathSignature: String = ""
     private var heartbeatTask: Task<Void, Never>?
+    private var autoSyncTask: Task<Void, Never>?
     private var durationTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var audioBridge: IosUdpAudioBridge?
+    private let bluetoothWake = BluetoothWakeHelper()
     private var activeSessionToken: String?
     private var activeHostAddress: String?
+    private var activeRequestId: String?
+    private var callStartedAt: Date = Date.distantPast
+    private var lastHangupAt: Date = Date.distantPast
     private var reconnectAttempt: Int = 0
     private var pendingPasscode: String?
     private var isManualUnpair: Bool = false
@@ -64,6 +80,7 @@ final class ActorClient: ObservableObject {
         static let sms = "actor_sms_json"
         static let simSlot = "actor_selected_sim"
         static let aecEnabled = "actor_aec_enabled"
+        static let btWakeEnabled = "actor_bt_wake_enabled"
     }
 
     init() {
@@ -83,6 +100,9 @@ final class ActorClient: ObservableObject {
         if defaults.object(forKey: Keys.aecEnabled) != nil {
             self.aecEnabled = defaults.bool(forKey: Keys.aecEnabled)
         }
+        if defaults.object(forKey: Keys.btWakeEnabled) != nil {
+            self.bluetoothWakeEnabled = defaults.bool(forKey: Keys.btWakeEnabled)
+        }
         if let raw = defaults.data(forKey: Keys.recents),
            let decoded = try? JSONDecoder().decode([RecentCallEntry].self, from: raw) {
             self.recents = decoded
@@ -96,16 +116,74 @@ final class ActorClient: ObservableObject {
             self.smsMessages = decoded
         }
 
+        configureNotificationsAndBluetooth()
         startNetworkPathMonitor()
         startDiscovery()
+    }
+
+    private func configureNotificationsAndBluetooth() {
+        let helper = NotificationHelper.shared
+        helper.configure()
+        helper.onAnswerFromNotification = { [weak self] in
+            Task { @MainActor in self?.answerIncomingCall() }
+        }
+        helper.onDeclineFromNotification = { [weak self] in
+            Task { @MainActor in self?.rejectIncomingCall() }
+        }
+        helper.onOpenMessages = { [weak self] in
+            Task { @MainActor in self?.requestedTab = 3 }
+        }
+        helper.onOpenRecents = { [weak self] in
+            Task { @MainActor in self?.requestedTab = 0 }
+        }
+
+        bluetoothWake.onStatusChanged = { [weak self] status in
+            Task { @MainActor in self?.bluetoothStatusText = status }
+        }
+        bluetoothWake.onPeerSpotted = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isBound, self.connectionState != .connected, !self.isManualUnpair else { return }
+                self.startDiscovery()
+            }
+        }
+        if isBound && bluetoothWakeEnabled {
+            bluetoothWake.start()
+        }
+    }
+
+    func handleAppBecameActive() {
+        guard isBound else { return }
+        if connectionState == .connected {
+            syncAllDataSilently()
+        } else if !isManualUnpair {
+            startDiscovery()
+        }
+    }
+
+    func requestNotificationPermission() {
+        NotificationHelper.shared.requestAuthorization()
+    }
+
+    func toggleBluetoothWake(_ enabled: Bool) {
+        bluetoothWakeEnabled = enabled
+        defaults.set(enabled, forKey: Keys.btWakeEnabled)
+        if enabled && isBound {
+            bluetoothWake.start()
+        } else {
+            bluetoothWake.stop()
+        }
     }
 
     func shutdown() {
         pathMonitor?.cancel()
         browser?.cancel()
         heartbeatTask?.cancel()
+        autoSyncTask?.cancel()
         durationTask?.cancel()
         reconnectTask?.cancel()
+        bluetoothWake.stop()
+        NotificationHelper.shared.stopRingtone()
+        NotificationHelper.shared.clearIncomingCallNotification()
         closeSocketOnly()
         audioBridge?.stop()
         audioBridge = nil
@@ -230,32 +308,59 @@ final class ActorClient: ObservableObject {
         }
     }
 
-    // MARK: - Synced SMS Messages (Sent & Received)
+    // MARK: - Synced SMS Messages (Full History, Sent & Received, Retry)
+
+    func syncAllDataSilently() {
+        guard connectionState == .connected else { return }
+        sendEnvelope(SignalingEnvelope(type: "SYNC_CONTACTS", deviceId: deviceId))
+        sendEnvelope(SignalingEnvelope(type: "SYNC_SMS", deviceId: deviceId))
+        sendEnvelope(SignalingEnvelope(type: "SYNC_CALL_LOG", deviceId: deviceId))
+    }
 
     func syncMessages() {
         guard connectionState == .connected else { return }
         sendEnvelope(SignalingEnvelope(type: "SYNC_SMS", deviceId: deviceId))
     }
 
-    func sendSms(to rawNumber: String, body: String, simSlot: Int? = nil) {
+    func syncCallLog() {
+        guard connectionState == .connected else { return }
+        sendEnvelope(SignalingEnvelope(type: "SYNC_CALL_LOG", deviceId: deviceId))
+    }
+
+    func markMessagesRead() {
+        unreadMessagesCount = 0
+    }
+
+    func markRecentsSeen() {
+        missedCallsCount = 0
+    }
+
+    func sendSms(to rawNumber: String, body: String, simSlot: Int? = nil, existingRequestId: String? = nil) {
         let cleaned = EmergencyGuard.sanitize(rawNumber)
         let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, !trimmedBody.isEmpty else { return }
-        guard connectionState == .connected else {
-            errorBanner = "Waiting for your Actual phone to send messages."
-            return
-        }
         let slot = simSlot ?? selectedSimSlot
-        let reqId = UUID().uuidString
+        let reqId = existingRequestId ?? UUID().uuidString
+        let connected = connectionState == .connected
+
         let optimistic = SmsMessageEntry(
             id: "out-\(reqId)",
             address: cleaned,
             body: trimmedBody,
             direction: "out",
             timestamp: Int64(Date().timeIntervalSince1970 * 1000),
-            simSlot: slot
+            simSlot: slot,
+            status: connected ? "sending" : "failed",
+            error: connected ? nil : "Offline — tap Retry when connected",
+            requestId: reqId
         )
         upsertSms(optimistic)
+
+        guard connected else {
+            errorBanner = "Not connected. Message saved with Retry."
+            NotificationHelper.shared.notifySmsFailed(recipient: contactName(for: cleaned) ?? cleaned)
+            return
+        }
         sendEnvelope(
             SignalingEnvelope(
                 type: "SEND_SMS",
@@ -266,6 +371,10 @@ final class ActorClient: ObservableObject {
                 body: trimmedBody
             )
         )
+    }
+
+    func retrySms(_ entry: SmsMessageEntry) {
+        sendSms(to: entry.address, body: entry.body, simSlot: entry.simSlot, existingRequestId: entry.requestId ?? entry.id.replacingOccurrences(of: "out-", with: ""))
     }
 
     private func upsertSms(_ entry: SmsMessageEntry) {
@@ -280,14 +389,19 @@ final class ActorClient: ObservableObject {
 
     private func mergeSmsHistory(_ incoming: [SmsMessageEntry]) {
         var byId: [String: SmsMessageEntry] = [:]
-        for item in smsMessages { byId[item.id] = item }
-        for item in incoming { byId[item.id] = item }
+        // Keep failed/sending local messages so user never loses Retry
+        for item in smsMessages {
+            byId[item.id] = item
+        }
+        for item in incoming {
+            byId[item.id] = item
+        }
         smsMessages = byId.values.sorted { $0.timestamp < $1.timestamp }
         persistSms()
     }
 
     private func persistSms() {
-        let trimmed = Array(smsMessages.suffix(250))
+        let trimmed = Array(smsMessages.suffix(1500))
         if let encoded = try? JSONEncoder().encode(trimmed) {
             defaults.set(encoded, forKey: Keys.sms)
         }
@@ -573,9 +687,13 @@ final class ActorClient: ObservableObject {
             statusDetail = "Ready"
             errorBanner = nil
             startHeartbeat()
-            // Sync contacts and sent/received SMS automatically once connected
-            sendEnvelope(SignalingEnvelope(type: "SYNC_CONTACTS", deviceId: deviceId))
-            sendEnvelope(SignalingEnvelope(type: "SYNC_SMS", deviceId: deviceId))
+            startAutoSyncLoop()
+            NotificationHelper.shared.requestAuthorization()
+            if bluetoothWakeEnabled {
+                bluetoothWake.start()
+            }
+            // Automatically sync all contacts, SMS history, and call log on connect
+            syncAllDataSilently()
 
         case "AUTH_ERROR":
             pendingPasscode = nil
@@ -614,16 +732,45 @@ final class ActorClient: ObservableObject {
             if let slot = env.simSlot {
                 selectedSimSlot = slot
             }
-            if let num = env.number, !num.isEmpty {
-                activeNumber = num
+            if let dir = env.direction {
+                callDirection = dir
             }
-            if nextState == .active && prevState != .active {
+            if let reqId = env.requestId {
+                activeRequestId = reqId
+            }
+            // Verify number: only accept number update when non-empty and not replacing a live outgoing call unexpectedly
+            if let num = env.number, !num.isEmpty {
+                if prevState == .idle || callDirection == "in" || activeNumber.isEmpty || Self.phoneMatchKey(num) == Self.phoneMatchKey(activeNumber) {
+                    activeNumber = num
+                }
+            }
+
+            if nextState == .ringing && callDirection == "in" && prevState != .ringing {
+                callStartedAt = Date()
+                callState = .ringing
+                NotificationHelper.shared.startRingtone()
+                let callerLabel = contactName(for: activeNumber) ?? activeNumber
+                NotificationHelper.shared.notifyIncomingCall(caller: callerLabel, simLabel: "SIM \(selectedSimSlot + 1)")
+            } else if nextState == .active && prevState != .active {
+                NotificationHelper.shared.stopRingtone()
+                NotificationHelper.shared.clearIncomingCallNotification()
+                callStartedAt = Date()
                 callState = .active
                 startCallTimer()
             } else if nextState == .idle || nextState == .ended || nextState == .failed {
-                // Simultaneous disconnect: cut immediately when Actual/remote ends call
+                NotificationHelper.shared.stopRingtone()
+                NotificationHelper.shared.clearIncomingCallNotification()
+                let wasIncomingMissed = (callDirection == "in" && prevState == .ringing)
+                if wasIncomingMissed && !activeNumber.isEmpty {
+                    missedCallsCount += 1
+                    NotificationHelper.shared.notifyMissedCall(
+                        caller: contactName(for: activeNumber) ?? activeNumber,
+                        simLabel: "SIM \(selectedSimSlot + 1)"
+                    )
+                }
                 if !activeNumber.isEmpty && (prevState == .active || prevState == .dialing || prevState == .ringing) {
-                    recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec)
+                    let callType = wasIncomingMissed ? "missed" : (callDirection == "in" ? "incoming" : "outgoing")
+                    recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec, callType: callType)
                 }
                 stopCallTimer()
                 audioBridge?.stop()
@@ -631,12 +778,24 @@ final class ActorClient: ObservableObject {
                 muted = false
                 speakerOn = false
                 callDurationSec = 0
+                callDirection = "out"
+                activeRequestId = nil
                 callState = .idle
                 if nextState == .failed {
                     errorBanner = env.reason ?? "Call could not be completed."
                 }
             } else {
                 callState = nextState
+            }
+
+        case "USSD_STATE":
+            let code = env.ussdCode ?? ussdSession?.code ?? ""
+            let state = env.state ?? "response"
+            let message = env.message ?? (state == "running" ? "Running \(code)..." : "Done")
+            let slot = env.simSlot ?? selectedSimSlot
+            ussdSession = UssdSessionState(code: code, status: state, message: message, simSlot: slot, requestId: env.requestId)
+            if state == "response" || state == "error" {
+                NotificationHelper.shared.notifyUssd(code: code, text: message)
             }
 
         case "AUDIO_START":
@@ -662,14 +821,27 @@ final class ActorClient: ObservableObject {
         case "SMS_HISTORY":
             mergeSmsHistory(env.messages ?? [])
 
+        case "CALL_LOG_DATA":
+            let incoming = env.callLogs ?? []
+            if !incoming.isEmpty {
+                recents = incoming.sorted { ($0.timestampMs ?? 0) > ($1.timestampMs ?? 0) }
+                if let encoded = try? JSONEncoder().encode(Array(recents.prefix(500))) {
+                    defaults.set(encoded, forKey: Keys.recents)
+                }
+            }
+
         case "SMS_SENT":
             if let msg = env.smsMessage {
-                // Replace optimistic entry if requestId matches
-                smsMessages.removeAll { $0.id == "out-\(env.requestId ?? "")" }
+                let reqKey = env.requestId ?? msg.requestId ?? ""
+                if !reqKey.isEmpty {
+                    smsMessages.removeAll { $0.id == "out-\(reqKey)" }
+                }
                 upsertSms(msg)
             }
             if env.success == false {
-                errorBanner = env.message ?? "Message could not be sent."
+                let target = env.smsMessage?.address ?? "recipient"
+                errorBanner = env.message ?? "Message failed to send. Tap Retry on the message."
+                NotificationHelper.shared.notifySmsFailed(recipient: contactName(for: target) ?? target)
             }
 
         case "SMS_RECEIVED":
@@ -677,7 +849,6 @@ final class ActorClient: ObservableObject {
             let body = env.preview ?? env.body ?? ""
             let ts = env.timestamp ?? Int64(Date().timeIntervalSince1970 * 1000)
             let slot = env.simSlot ?? selectedSimSlot
-            lastSms = "\(from): \(body)"
             upsertSms(
                 SmsMessageEntry(
                     id: "in-\(ts)-\(from)",
@@ -685,8 +856,15 @@ final class ActorClient: ObservableObject {
                     body: body,
                     direction: "in",
                     timestamp: ts,
-                    simSlot: slot
+                    simSlot: slot,
+                    status: "sent"
                 )
+            )
+            unreadMessagesCount += 1
+            NotificationHelper.shared.notifySms(
+                sender: contactName(for: from) ?? from,
+                body: body,
+                simLabel: "SIM \(slot + 1)"
             )
 
         case "ERROR":
@@ -699,12 +877,31 @@ final class ActorClient: ObservableObject {
 
     private func handleSocketClosed(hostAddress: String) {
         heartbeatTask?.cancel()
+        autoSyncTask?.cancel()
+        NotificationHelper.shared.stopRingtone()
+        NotificationHelper.shared.clearIncomingCallNotification()
         audioBridge?.stop()
         audioBridge = nil
         if callState != .idle {
+            if !activeNumber.isEmpty {
+                recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec, callType: callDirection == "in" ? "missed" : "outgoing")
+            }
             stopCallTimer()
             callState = .idle
+            callDirection = "out"
             callDurationSec = 0
+            activeRequestId = nil
+            errorBanner = "Connection lost — call ended safely on this phone."
+        }
+        // Mark any in-flight 'sending' SMS as 'failed' so Retry appears cleanly
+        var updatedSending = false
+        for idx in smsMessages.indices where smsMessages[idx].status == "sending" {
+            smsMessages[idx].status = "failed"
+            smsMessages[idx].error = "Connection interrupted — tap Retry"
+            updatedSending = true
+        }
+        if updatedSending {
+            persistSms()
         }
         guard isBound, !isManualUnpair, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty else {
             if connectionState != .wrongPasscode {
@@ -740,6 +937,10 @@ final class ActorClient: ObservableObject {
             errorBanner = "Enter a phone number to call."
             return
         }
+        if EmergencyGuard.isUssdCode(cleaned) {
+            runUssdCode(cleaned)
+            return
+        }
         if EmergencyGuard.isEmergencyNumber(cleaned) {
             errorBanner = "Emergency numbers (\(cleaned)) cannot be placed through relay. Use your iPhone emergency dialer directly."
             return
@@ -748,8 +949,12 @@ final class ActorClient: ObservableObject {
             errorBanner = "Waiting for your Actual phone to connect."
             return
         }
+        let reqId = UUID().uuidString
         errorBanner = nil
         activeNumber = cleaned
+        activeRequestId = reqId
+        callDirection = "out"
+        callStartedAt = Date()
         callDurationSec = 0
         callState = .dialing
         sendEnvelope(
@@ -758,29 +963,97 @@ final class ActorClient: ObservableObject {
                 deviceId: deviceId,
                 number: cleaned,
                 simSlot: selectedSimSlot,
-                requestId: UUID().uuidString
+                requestId: reqId
             )
         )
     }
 
-    func hangupCall() {
-        // Send HANGUP immediately so Actual cuts simultaneously, and cut local UI immediately
-        sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: deviceId, reason: "user_hangup"))
+    func runUssdCode(_ rawCode: String) {
+        let code = EmergencyGuard.sanitize(rawCode)
+        guard connectionState == .connected else {
+            errorBanner = "Connect to your Actual phone to run \(code)."
+            return
+        }
+        let reqId = UUID().uuidString
+        ussdSession = UssdSessionState(
+            code: code,
+            status: "running",
+            message: "Running \(code) on SIM \(selectedSimSlot + 1)...",
+            simSlot: selectedSimSlot,
+            requestId: reqId
+        )
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "USSD_REQUEST",
+                deviceId: deviceId,
+                simSlot: selectedSimSlot,
+                requestId: reqId,
+                ussdCode: code
+            )
+        )
+    }
+
+    func dismissUssdDialog() {
+        ussdSession = nil
+    }
+
+    func answerIncomingCall() {
+        NotificationHelper.shared.stopRingtone()
+        NotificationHelper.shared.clearIncomingCallNotification()
+        callStartedAt = Date()
+        sendEnvelope(SignalingEnvelope(type: "ANSWER", deviceId: deviceId, requestId: activeRequestId))
+        callState = .active
+        startCallTimer()
+    }
+
+    func rejectIncomingCall() {
+        NotificationHelper.shared.stopRingtone()
+        NotificationHelper.shared.clearIncomingCallNotification()
+        sendEnvelope(SignalingEnvelope(type: "REJECT", deviceId: deviceId, requestId: activeRequestId, reason: "user_declined"))
         if !activeNumber.isEmpty {
-            recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec)
+            recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: 0, callType: "rejected")
         }
         stopCallTimer()
         audioBridge?.stop()
         audioBridge = nil
         muted = false
         speakerOn = false
+        callDirection = "out"
+        activeRequestId = nil
+        callState = .idle
+        callDurationSec = 0
+    }
+
+    func hangupCall(bypassDebounce: Bool = false) {
+        let now = Date()
+        // Prevent accidental butt-dial / double-tap bounce right after connect
+        if !bypassDebounce && (now.timeIntervalSince(callStartedAt) < 0.4 || now.timeIntervalSince(lastHangupAt) < 0.6) {
+            return
+        }
+        lastHangupAt = now
+
+        NotificationHelper.shared.stopRingtone()
+        NotificationHelper.shared.clearIncomingCallNotification()
+        sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: deviceId, requestId: activeRequestId, reason: "user_hangup"))
+        if !activeNumber.isEmpty {
+            recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec, callType: callDirection == "in" ? "incoming" : "outgoing")
+        }
+        stopCallTimer()
+        audioBridge?.stop()
+        audioBridge = nil
+        muted = false
+        speakerOn = false
+        callDirection = "out"
+        activeRequestId = nil
         callState = .idle
         callDurationSec = 0
     }
 
     func unpairPhones() {
         isManualUnpair = true
+        bluetoothWake.stop()
         reconnectTask?.cancel()
+        autoSyncTask?.cancel()
         closeSocketOnly()
         defaults.set(false, forKey: Keys.isBound)
         defaults.removeObject(forKey: Keys.boundToken)
@@ -797,6 +1070,22 @@ final class ActorClient: ObservableObject {
             return
         }
         task.send(.string(json)) { _ in }
+    }
+
+    private func startAutoSyncLoop() {
+        autoSyncTask?.cancel()
+        autoSyncTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if self.connectionState == .connected {
+                        self.sendEnvelope(SignalingEnvelope(type: "SYNC_SMS", deviceId: self.deviceId))
+                        self.sendEnvelope(SignalingEnvelope(type: "SYNC_CALL_LOG", deviceId: self.deviceId))
+                    }
+                }
+            }
+        }
     }
 
     private func startHeartbeat() {
@@ -842,21 +1131,26 @@ final class ActorClient: ObservableObject {
 
     private func closeSocketOnly() {
         heartbeatTask?.cancel()
+        autoSyncTask?.cancel()
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
     }
 
-    private func recordRecent(number: String, simSlot: Int, duration: Int) {
+    private func recordRecent(number: String, simSlot: Int, duration: Int, callType: String = "outgoing") {
         let formatter = DateFormatter()
+        formatter.dateStyle = .short
         formatter.timeStyle = .short
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let entry = RecentCallEntry(
             id: UUID().uuidString,
             number: number,
             simSlot: simSlot,
             durationSec: duration,
-            timestamp: formatter.string(from: Date())
+            timestamp: formatter.string(from: Date()),
+            callType: callType,
+            timestampMs: nowMs
         )
-        recents = [entry] + recents.prefix(49)
+        recents = [entry] + recents.prefix(499)
         if let encoded = try? JSONEncoder().encode(recents) {
             defaults.set(encoded, forKey: Keys.recents)
         }

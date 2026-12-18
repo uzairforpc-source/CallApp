@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -19,9 +20,15 @@ import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.provider.CallLog
+import android.provider.Telephony
 import android.telecom.TelecomManager
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import com.trrn.relay.R
 import com.trrn.relay.data.AppPreferences
@@ -100,6 +107,11 @@ class GatewayForegroundService : Service() {
     private var simPollJob: Job? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var bluetoothWakeHelper: BluetoothWakeHelper? = null
+    private var smsObserver: ContentObserver? = null
+    private var callLogObserver: ContentObserver? = null
+    private var smsSyncJob: Job? = null
+    private var callLogSyncJob: Job? = null
 
     private val authenticatedClients = ConcurrentHashMap<WebSocket, String>()
     private var lastTerminalUdpAddress: InetSocketAddress? = null
@@ -178,6 +190,7 @@ class GatewayForegroundService : Service() {
     }
 
     fun resetPairingAndPasscode() {
+        bluetoothWakeHelper?.stop()
         authenticatedClients.keys.forEach { runCatching { it.close() } }
         authenticatedClients.clear()
         val (newToken, newCode) = prefs.resetGatewayBinding()
@@ -249,8 +262,58 @@ class GatewayForegroundService : Service() {
         startUdpRelay()
         registerMdnsService(localIp, deviceId, primary?.carrier ?: "No SIM", halReport.halStatus.name)
         registerNetworkCallback()
+        registerContentObservers()
+        if (bound) {
+            startBluetoothWake()
+        }
         observeTelecomAndSms()
         startSimSignalPolling()
+    }
+
+    private fun startBluetoothWake() {
+        if (bluetoothWakeHelper == null) {
+            bluetoothWakeHelper = BluetoothWakeHelper(
+                context = this,
+                onLog = { appendLog(it) },
+                onPeerSpotted = {
+                    serviceScope.launch {
+                        delay(1200)
+                        broadcastHostStatus()
+                    }
+                }
+            )
+        }
+        bluetoothWakeHelper?.start()
+    }
+
+    private fun registerContentObservers() {
+        val mainHandler = Handler(Looper.getMainLooper())
+        smsObserver = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean) {
+                if (authenticatedClients.isEmpty()) return
+                smsSyncJob?.cancel()
+                smsSyncJob = serviceScope.launch {
+                    delay(700)
+                    val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
+                    broadcastSignaling(SignalingEnvelope(type = "SMS_HISTORY", messages = history))
+                }
+            }
+        }
+        callLogObserver = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean) {
+                if (authenticatedClients.isEmpty()) return
+                callLogSyncJob?.cancel()
+                callLogSyncJob = serviceScope.launch {
+                    delay(700)
+                    val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
+                    broadcastSignaling(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs))
+                }
+            }
+        }
+        runCatching {
+            smsObserver?.let { contentResolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, it) }
+            callLogObserver?.let { contentResolver.registerContentObserver(CallLog.Calls.CONTENT_URI, true, it) }
+        }
     }
 
     private fun registerNetworkCallback() {
@@ -388,13 +451,24 @@ class GatewayForegroundService : Service() {
         serviceScope.launch {
             TelecomStateRegistry.callState.collect { callState ->
                 val number = TelecomStateRegistry.activeNumber.value.orEmpty()
+                val dir = TelecomStateRegistry.callDirection.value
+                val reqId = TelecomStateRegistry.activeRequestId.value
                 _state.value = _state.value.copy(callState = callState, activeNumber = number.ifBlank { null })
+
+                // When no Actor is connected, leave Actual phone to work completely like a normal phone
+                if (authenticatedClients.isEmpty()) {
+                    audioBridge.stopBridge()
+                    return@collect
+                }
+
                 broadcastSignaling(
                     SignalingEnvelope(
                         type = "CALL_STATE",
                         state = callState.name,
                         number = number,
                         simSlot = _state.value.activeSimSlot,
+                        direction = dir,
+                        requestId = reqId,
                         timestamp = System.currentTimeMillis()
                     )
                 )
@@ -426,6 +500,13 @@ class GatewayForegroundService : Service() {
                 } else if (callState == CallState.ENDED || callState == CallState.FAILED || callState == CallState.IDLE) {
                     audioBridge.stopBridge()
                     broadcastSignaling(SignalingEnvelope(type = "AUDIO_STOP", reason = callState.name))
+                    if (callState == CallState.ENDED || callState == CallState.FAILED) {
+                        serviceScope.launch {
+                            delay(1000)
+                            val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
+                            broadcastSignaling(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs))
+                        }
+                    }
                 }
             }
         }
@@ -433,27 +514,126 @@ class GatewayForegroundService : Service() {
         serviceScope.launch {
             SmsEventBus.events.collect { sms ->
                 appendLog("Text message received from ${sms.from}")
-                broadcastSignaling(
-                    SignalingEnvelope(
-                        type = "SMS_RECEIVED",
-                        from = sms.from,
-                        preview = sms.body,
-                        timestamp = sms.timestampMs
+                if (authenticatedClients.isNotEmpty()) {
+                    broadcastSignaling(
+                        SignalingEnvelope(
+                            type = "SMS_RECEIVED",
+                            from = sms.from,
+                            preview = sms.body,
+                            timestamp = sms.timestampMs,
+                            simSlot = _state.value.activeSimSlot
+                        )
                     )
-                )
+                    delay(600)
+                    val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
+                    broadcastSignaling(SignalingEnvelope(type = "SMS_HISTORY", messages = history))
+                }
             }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun placeCellularCall(rawNumber: String, requestedSlot: Int) {
+    private fun executeUssdRequest(rawCode: String, requestedSlot: Int, requestId: String?) {
+        val code = EmergencyGuard.sanitize(rawCode)
+        val simSlot = requestedSlot.coerceIn(0, 1)
+        _state.value = _state.value.copy(activeSimSlot = simSlot)
+        appendLog("Running USSD $code on SIM ${simSlot + 1}...")
+        broadcastSignaling(
+            SignalingEnvelope(
+                type = "USSD_STATE",
+                state = "running",
+                ussdCode = code,
+                simSlot = simSlot,
+                requestId = requestId,
+                message = "Running $code on SIM ${simSlot + 1}..."
+            )
+        )
+
+        val baseTm = getSystemService(TelephonyManager::class.java)
+        val sm = getSystemService(SubscriptionManager::class.java)
+        val sub = sm?.activeSubscriptionInfoList.orEmpty().firstOrNull { it.simSlotIndex == simSlot }
+        val tm = if (sub != null) baseTm?.createForSubscriptionId(sub.subscriptionId) else baseTm
+
+        if (tm == null) {
+            broadcastSignaling(
+                SignalingEnvelope(
+                    type = "USSD_STATE",
+                    state = "error",
+                    ussdCode = code,
+                    simSlot = simSlot,
+                    requestId = requestId,
+                    message = "Mobile network unavailable for USSD."
+                )
+            )
+            return
+        }
+
+        val callback = object : TelephonyManager.UssdResponseCallback() {
+            override fun onReceiveUssdResponse(telephonyManager: TelephonyManager, request: String, response: CharSequence) {
+                val text = response.toString()
+                appendLog("USSD $code response received.")
+                broadcastSignaling(
+                    SignalingEnvelope(
+                        type = "USSD_STATE",
+                        state = "response",
+                        ussdCode = code,
+                        simSlot = simSlot,
+                        requestId = requestId,
+                        message = text
+                    )
+                )
+            }
+
+            override fun onReceiveUssdResponseFailed(telephonyManager: TelephonyManager, request: String, failureCode: Int) {
+                val errText = when (failureCode) {
+                    TelephonyManager.USSD_ERROR_SERVICE_UNAVAIL -> "Carrier USSD service unavailable."
+                    TelephonyManager.USSD_RETURN_FAILURE -> "Carrier returned an error for $code."
+                    else -> "USSD failed (code $failureCode)."
+                }
+                appendLog("USSD $code failed: $errText")
+                broadcastSignaling(
+                    SignalingEnvelope(
+                        type = "USSD_STATE",
+                        state = "error",
+                        ussdCode = code,
+                        simSlot = simSlot,
+                        requestId = requestId,
+                        message = errText
+                    )
+                )
+            }
+        }
+
+        runCatching {
+            tm.sendUssdRequest(code, callback, Handler(Looper.getMainLooper()))
+        }.onFailure { err ->
+            broadcastSignaling(
+                SignalingEnvelope(
+                    type = "USSD_STATE",
+                    state = "error",
+                    ussdCode = code,
+                    simSlot = simSlot,
+                    requestId = requestId,
+                    message = err.message ?: "Unable to run USSD code."
+                )
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun placeCellularCall(rawNumber: String, requestedSlot: Int, requestId: String?) {
         val cleaned = EmergencyGuard.sanitize(rawNumber)
+        if (EmergencyGuard.isUssdCode(cleaned)) {
+            executeUssdRequest(cleaned, requestedSlot, requestId)
+            return
+        }
         if (EmergencyGuard.isEmergencyNumber(cleaned)) {
             appendLog("Blocked emergency number ($cleaned). Use normal phone dialer for emergencies.")
             broadcastSignaling(
                 SignalingEnvelope(
                     type = "ERROR",
                     code = "EMERGENCY_NUMBER_BLOCKED",
+                    requestId = requestId,
                     message = "Emergency numbers must be dialed directly from the phone."
                 )
             )
@@ -472,7 +652,7 @@ class GatewayForegroundService : Service() {
         }
 
         runCatching {
-            TelecomStateRegistry.forceState(CallState.DIALING, cleaned)
+            TelecomStateRegistry.prepareOutgoingCall(cleaned, requestId)
             telecom.placeCall(Uri.fromParts("tel", cleaned, null), extras)
             appendLog("Calling $cleaned via SIM ${simSlot + 1}")
         }.onFailure { err ->
@@ -549,6 +729,11 @@ class GatewayForegroundService : Service() {
 
     override fun onDestroy() {
         simPollJob?.cancel()
+        smsSyncJob?.cancel()
+        callLogSyncJob?.cancel()
+        bluetoothWakeHelper?.stop()
+        runCatching { smsObserver?.let { contentResolver.unregisterContentObserver(it) } }
+        runCatching { callLogObserver?.let { contentResolver.unregisterContentObserver(it) } }
         audioBridge.stopBridge()
         runCatching { wsServer?.stop(500) }
         runCatching { udpSocket?.close() }
@@ -603,6 +788,17 @@ class GatewayForegroundService : Service() {
                             )
                         )
                         conn.send(TrrnJson.encode(buildHostStatusEnvelope()))
+                        startBluetoothWake()
+                        serviceScope.launch {
+                            val contacts = ContactsSmsHelper.readContacts(this@GatewayForegroundService)
+                            val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
+                            val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
+                            if (conn.isOpen) {
+                                conn.send(TrrnJson.encode(SignalingEnvelope(type = "CONTACTS_DATA", contacts = contacts)))
+                                conn.send(TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
+                                conn.send(TrrnJson.encode(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs)))
+                            }
+                        }
                     } else {
                         appendLog("Wrong passcode entered on Actor phone")
                         conn.send(
@@ -621,11 +817,25 @@ class GatewayForegroundService : Service() {
                         conn.send(TrrnJson.encode(SignalingEnvelope(type = "ERROR", code = "UNAUTHORIZED", message = "Phones are not paired yet.")))
                         return
                     }
-                    placeCellularCall(env.number.orEmpty(), env.simSlot ?: 0)
+                    placeCellularCall(env.number.orEmpty(), env.simSlot ?: 0, env.requestId)
+                }
+                "USSD_REQUEST" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    executeUssdRequest(env.ussdCode ?: env.number.orEmpty(), env.simSlot ?: 0, env.requestId)
+                }
+                "ANSWER" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    TelecomStateRegistry.answerIncomingCall()
+                    appendLog("Incoming call answered from Actor phone.")
+                }
+                "REJECT" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    TelecomStateRegistry.rejectIncomingCall(this@GatewayForegroundService)
+                    appendLog("Incoming call declined from Actor phone.")
                 }
                 "HANGUP" -> {
                     if (!authenticatedClients.containsKey(conn)) return
-                    TelecomStateRegistry.hangupActiveCall(this@GatewayForegroundService)
+                    TelecomStateRegistry.hangupActiveCall(this@GatewayForegroundService, force = true)
                     appendLog("Call ended from Actor phone.")
                 }
                 "SYNC_CONTACTS" -> {
@@ -646,36 +856,45 @@ class GatewayForegroundService : Service() {
                         }
                     }
                 }
+                "SYNC_CALL_LOG" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    serviceScope.launch {
+                        val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
+                        if (conn.isOpen) {
+                            conn.send(TrrnJson.encode(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs)))
+                        }
+                    }
+                }
                 "SEND_SMS" -> {
                     if (!authenticatedClients.containsKey(conn)) return
                     val to = env.to.orEmpty()
                     val body = env.body.orEmpty()
                     val slot = (env.simSlot ?: 0).coerceIn(0, 1)
+                    val reqId = env.requestId ?: UUID.randomUUID().toString()
                     if (to.isBlank() || body.isBlank()) return
                     serviceScope.launch {
                         val (ok, err) = ContactsSmsHelper.sendSms(this@GatewayForegroundService, to, body, slot)
                         val msg = SmsMessageEntry(
-                            id = "out-${env.requestId ?: UUID.randomUUID()}",
+                            id = "out-$reqId",
                             address = to,
                             body = body,
                             direction = "out",
                             timestamp = System.currentTimeMillis(),
-                            simSlot = slot
+                            simSlot = slot,
+                            status = if (ok) "sent" else "failed",
+                            error = if (ok) null else err,
+                            requestId = reqId
                         )
                         appendLog(if (ok) "Sent text to $to via SIM ${slot + 1}" else "SMS send failed: $err")
-                        if (conn.isOpen) {
-                            conn.send(
-                                TrrnJson.encode(
-                                    SignalingEnvelope(
-                                        type = "SMS_SENT",
-                                        requestId = env.requestId,
-                                        success = ok,
-                                        message = err,
-                                        smsMessage = msg
-                                    )
-                                )
+                        broadcastSignaling(
+                            SignalingEnvelope(
+                                type = "SMS_SENT",
+                                requestId = reqId,
+                                success = ok,
+                                message = err,
+                                smsMessage = msg
                             )
-                        }
+                        )
                     }
                 }
                 "HEARTBEAT" -> {
