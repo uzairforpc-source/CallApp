@@ -11,8 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Show Xcode version
+        run: xcodebuild -version
+
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen || which xcodegen
 
       - name: Generate Xcode project
         working-directory: ios/SimpleCallActor
@@ -20,7 +23,9 @@ jobs:
 
       - name: Build unsigned iOS app bundle
         working-directory: ios/SimpleCallActor
+        shell: bash
         run: |
+          set -eo pipefail
           xcodebuild clean build \
             -project SimpleCallActor.xcodeproj \
             -scheme SimpleCallActor \
@@ -30,11 +35,14 @@ jobs:
             -derivedDataPath build \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO \
+            SWIFT_STRICT_CONCURRENCY=minimal
 
       - name: Package IPA for SideStore
         working-directory: ios/SimpleCallActor
+        shell: bash
         run: |
+          set -eo pipefail
           rm -rf Payload SimpleCallActor-SideStore.ipa
           mkdir -p Payload
           APP_PATH="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"

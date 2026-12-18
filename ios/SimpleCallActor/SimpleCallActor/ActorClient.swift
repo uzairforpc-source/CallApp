@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import Darwin
 import Network
 import AVFoundation
@@ -99,12 +100,15 @@ final class ActorClient: ObservableObject {
         startDiscovery()
     }
 
-    deinit {
+    func shutdown() {
         pathMonitor?.cancel()
         browser?.cancel()
         heartbeatTask?.cancel()
         durationTask?.cancel()
         reconnectTask?.cancel()
+        closeSocketOnly()
+        audioBridge?.stop()
+        audioBridge = nil
     }
 
     func selectSimSlot(_ slot: Int) {
@@ -341,8 +345,14 @@ final class ActorClient: ObservableObject {
 
         nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
-            for result in results {
+            let services: [(String, String, String)] = results.compactMap { result in
                 if case let .service(name, type, domain, _) = result.endpoint {
+                    return (name, type, domain)
+                }
+                return nil
+            }
+            Task { @MainActor in
+                for (name, type, domain) in services {
                     self.resolveBonjourEndpoint(name: name, type: type, domain: domain)
                 }
             }
@@ -363,13 +373,12 @@ final class ActorClient: ObservableObject {
         let endpoint = NWEndpoint.service(name: name, type: type, domain: domain, interface: nil)
         let connection = NWConnection(to: endpoint, using: .tcp)
         connection.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
             if case .ready = state,
                case let .hostPort(host, _) = connection.currentPath?.remoteEndpoint {
-                let ip = Self.cleanHostString(String(describing: host))
+                let ip = ActorClient.cleanHostString(String(describing: host))
                 connection.cancel()
                 Task { @MainActor in
-                    self.handleHostFound(ip)
+                    self?.handleHostFound(ip)
                 }
             } else if case .failed = state {
                 connection.cancel()
@@ -660,7 +669,7 @@ final class ActorClient: ObservableObject {
                 upsertSms(msg)
             }
             if env.success == false {
-                errorBanner = env.error ?? "Message could not be sent."
+                errorBanner = env.message ?? "Message could not be sent."
             }
 
         case "SMS_RECEIVED":
@@ -853,35 +862,42 @@ final class ActorClient: ObservableObject {
         }
     }
 
-    static func phoneMatchKey(_ raw: String) -> String {
+    nonisolated static func phoneMatchKey(_ raw: String) -> String {
         let digits = raw.filter(\.isNumber)
         return digits.count > 10 ? String(digits.suffix(10)) : digits
     }
 
-    private static func cleanHostString(_ raw: String) -> String {
+    nonisolated private static func cleanHostString(_ raw: String) -> String {
         raw.split(separator: "%").first.map(String.init) ?? raw
     }
 
-    private static func tcpProbe(ip: String, port: UInt16, timeoutMs: Int) async -> Bool {
-        await withCheckedContinuation { continuation in
-            let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: port)!)
+    nonisolated private static func tcpProbe(ip: String, port: UInt16, timeoutMs: Int) async -> Bool {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
+        return await withCheckedContinuation { continuation in
+            let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(ip), port: nwPort)
             let conn = NWConnection(to: endpoint, using: .tcp)
             final class Gate: @unchecked Sendable {
-                var done = false
+                private let lock = NSLock()
+                private var done = false
+                func claim() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if done { return false }
+                    done = true
+                    return true
+                }
             }
             let gate = Gate()
 
             conn.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    if !gate.done {
-                        gate.done = true
+                    if gate.claim() {
                         conn.cancel()
                         continuation.resume(returning: true)
                     }
                 case .failed, .cancelled:
-                    if !gate.done {
-                        gate.done = true
+                    if gate.claim() {
                         continuation.resume(returning: false)
                     }
                 default:
@@ -890,8 +906,7 @@ final class ActorClient: ObservableObject {
             }
             conn.start(queue: .global())
             DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) {
-                if !gate.done {
-                    gate.done = true
+                if gate.claim() {
                     conn.cancel()
                     continuation.resume(returning: false)
                 }
@@ -899,7 +914,7 @@ final class ActorClient: ObservableObject {
         }
     }
 
-    private static func getLocalWiFiAddress() -> String? {
+    nonisolated private static func getLocalWiFiAddress() -> String? {
         var address: String?
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         if getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr {
@@ -936,7 +951,7 @@ final class IosUdpAudioBridge {
     init(hostIp: String, port: UInt16, sessionToken: String, speakerOn: Bool, muted: Bool) {
         self.connection = NWConnection(
             host: NWEndpoint.Host(hostIp),
-            port: NWEndpoint.Port(rawValue: port)!,
+            port: NWEndpoint.Port(rawValue: port) ?? .any,
             using: .udp
         )
         self.cipher = UdpAudioCipher(authToken: sessionToken)

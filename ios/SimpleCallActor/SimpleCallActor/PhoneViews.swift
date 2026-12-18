@@ -169,8 +169,8 @@ struct IosPairingScreen: View {
                     DisclosureGroup("Actual Phone Address / VPN (Optional)", isExpanded: $showManualIp) {
                         VStack(spacing: 10) {
                             TextField("192.168.43.1 or Tailscale IP", text: $client.manualHostIp)
-                                .autocapitalization(.none)
-                                .disableAutocorrection(true)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
                                 .textFieldStyle(.roundedBorder)
                             Button("Connect to Address") {
                                 client.connectWithManualIp(client.manualHostIp)
@@ -605,16 +605,21 @@ struct IosContactsView: View {
     }
 }
 
+private struct SmsThread: Identifiable {
+    let id: String
+    let address: String
+    let latest: SmsMessageEntry
+}
+
 struct IosMessagesView: View {
     @ObservedObject var client: ActorClient
     @Binding var openAddress: String?
 
-    @State private var selectedAddress: String? = nil
     @State private var showCompose = false
     @State private var composeTo = ""
     @State private var composeBody = ""
 
-    private var threads: [(address: String, latest: SmsMessageEntry)] {
+    private var threads: [SmsThread] {
         var grouped: [String: SmsMessageEntry] = [:]
         for msg in client.smsMessages {
             let key = ActorClient.phoneMatchKey(msg.address).isEmpty ? msg.address : ActorClient.phoneMatchKey(msg.address)
@@ -626,9 +631,9 @@ struct IosMessagesView: View {
                 grouped[key] = msg
             }
         }
-        return grouped.values
-            .sorted { $0.timestamp > $1.timestamp }
-            .map { (address: $0.address, latest: $0) }
+        return grouped
+            .sorted { $0.value.timestamp > $1.value.timestamp }
+            .map { SmsThread(id: $0.key, address: $0.value.address, latest: $0.value) }
     }
 
     var body: some View {
@@ -644,7 +649,7 @@ struct IosMessagesView: View {
                     }
                     .padding(.vertical, 8)
                 } else {
-                    ForEach(threads, id: \.address) { thread in
+                    ForEach(threads) { thread in
                         NavigationLink {
                             IosSmsThreadView(client: client, address: thread.address)
                         } label: {
@@ -849,8 +854,8 @@ struct IosSettingsView: View {
 
                 Section(header: Text("Auto-Reconnect Across Networks"), footer: Text("On the same Wi-Fi or Hotspot, both phones reconnect automatically. To reconnect across separate mobile/Wi-Fi networks over the internet, install a private VPN like Tailscale on both phones and enter the Actual phone's VPN IP or a wss:// relay URL here.")) {
                     TextField("Tailscale IP or wss://relay.example.com", text: $remoteHostDraft)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
                     Button("Save Remote Host & Reconnect") {
                         client.saveRemoteHostAddress(remoteHostDraft)
                     }
