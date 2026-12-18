@@ -1,0 +1,6 @@
+id=trrn_relay_gateway
+name=Simple Call Audio Helper
+version=v1.2.0
+versionCode=3
+author=Simple Call
+description=Installs Simple Call (com.trrn.relay) as a privileged system app with call audio capture, routing, phone/SMS, and background keep-alive permissions for Actual Phone mode.

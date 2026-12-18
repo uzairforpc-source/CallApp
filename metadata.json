@@ -1,0 +1,6 @@
+{
+  "name": "Trrn Relay",
+  "description": "Dual-role Android cellular Gateway and Twoyi Terminal relay app with WebSocket :47800 signaling, encrypted UDP :47804 audio, mDNS discovery, and interactive dual-device simulator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

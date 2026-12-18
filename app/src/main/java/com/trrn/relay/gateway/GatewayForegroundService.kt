@@ -1,0 +1,619 @@
+package com.trrn.relay.gateway
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Binder
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.os.PowerManager
+import android.telecom.TelecomManager
+import androidx.core.app.NotificationCompat
+import com.trrn.relay.R
+import com.trrn.relay.data.AppPreferences
+import com.trrn.relay.protocol.CallState
+import com.trrn.relay.protocol.EmergencyGuard
+import com.trrn.relay.protocol.PairingPayload
+import com.trrn.relay.protocol.SignalingEnvelope
+import com.trrn.relay.protocol.SimSlotInfo
+import com.trrn.relay.protocol.TrrnConstants
+import com.trrn.relay.protocol.TrrnJson
+import com.trrn.relay.protocol.UdpAudioCipher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.java_websocket.WebSocket
+import org.java_websocket.handshake.ClientHandshake
+import org.java_websocket.server.WebSocketServer
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+data class GatewayDashboardState(
+    val running: Boolean = false,
+    val localIp: String = "0.0.0.0",
+    val deviceId: String = "",
+    val pairingPin: String = "000000",
+    val authToken: String = "",
+    val pairingUri: String = "",
+    val isBoundToActor: Boolean = false,
+    val simReady: Boolean = false,
+    val simCarrier: String = "No SIM",
+    val simSlots: List<SimSlotInfo> = emptyList(),
+    val activeSimSlot: Int = 0,
+    val rootGranted: Boolean = false,
+    val captureAudioOutput: Boolean = false,
+    val modifyAudioRouting: Boolean = false,
+    val audioHalStatus: String = "UNKNOWN",
+    val audioDiagnostic: String = "",
+    val mdnsAdvertising: Boolean = false,
+    val connectedTerminals: Int = 0,
+    val callState: CallState = CallState.IDLE,
+    val activeNumber: String? = null,
+    val checklist: List<SetupCheckItem> = emptyList(),
+    val statusNote: String? = null,
+    val diagnosticsLog: List<String> = emptyList()
+)
+
+class GatewayForegroundService : Service() {
+    private val binder = LocalBinder()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var prefs: AppPreferences
+    private lateinit var audioBridge: GatewayAudioBridge
+
+    private var wsServer: TrrnWebSocketServer? = null
+    private var udpSocket: DatagramSocket? = null
+    private var udpCipher: UdpAudioCipher? = null
+    private var nsdManager: NsdManager? = null
+    private var registrationListener: NsdManager.RegistrationListener? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var simPollJob: Job? = null
+
+    private val authenticatedClients = ConcurrentHashMap<WebSocket, String>()
+    private var lastTerminalUdpAddress: InetSocketAddress? = null
+    private val udpSequence = AtomicInteger(0)
+
+    private val _state = MutableStateFlow(GatewayDashboardState())
+    val state: StateFlow<GatewayDashboardState> = _state.asStateFlow()
+
+    inner class LocalBinder : Binder() {
+        fun getService(): GatewayForegroundService = this@GatewayForegroundService
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = AppPreferences(this)
+        audioBridge = GatewayAudioBridge(this) { msg -> appendLog(msg) }
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val notification = buildNotification("Ready for Actor calls")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        if (!_state.value.running) {
+            startGateway()
+        } else {
+            refreshChecklist()
+        }
+        return START_STICKY
+    }
+
+    fun refreshChecklist() {
+        serviceScope.launch {
+            val checks = ActualChecklistHelper.runChecks(this@GatewayForegroundService)
+            val halReport = audioBridge.inspectCapabilities()
+            val slots = SimStatusHelper.readSimSlots(this@GatewayForegroundService)
+            val primary = slots.firstOrNull { it.ready } ?: slots.firstOrNull()
+            _state.value = _state.value.copy(
+                checklist = checks,
+                simReady = slots.any { it.ready },
+                simCarrier = primary?.carrier ?: "No SIM",
+                simSlots = slots,
+                rootGranted = checks.firstOrNull { it.id == "root" }?.ok == true,
+                captureAudioOutput = halReport.hasCaptureAudioOutput,
+                modifyAudioRouting = halReport.hasModifyAudioRouting,
+                audioHalStatus = halReport.halStatus.name,
+                audioDiagnostic = halReport.diagnosticMessage
+            )
+            broadcastHostStatus()
+        }
+    }
+
+    fun setStatusNote(note: String?) {
+        _state.value = _state.value.copy(statusNote = note)
+    }
+
+    fun resetPairingAndPasscode() {
+        authenticatedClients.keys.forEach { runCatching { it.close() } }
+        authenticatedClients.clear()
+        val (newToken, newCode) = prefs.resetGatewayBinding()
+        udpCipher = UdpAudioCipher(newToken)
+        val localIp = resolveLocalIpv4Address()
+        val pairing = PairingPayload(
+            deviceId = _state.value.deviceId,
+            deviceName = Build.MODEL ?: "Actual Phone",
+            ip = localIp,
+            port = TrrnConstants.WS_PORT,
+            token = newToken,
+            pin = newCode
+        )
+        _state.value = _state.value.copy(
+            pairingPin = newCode,
+            authToken = newToken,
+            pairingUri = pairing.toUriString(),
+            isBoundToActor = false,
+            connectedTerminals = 0,
+            statusNote = "Pairing reset. Enter the new passcode on your Actor phone."
+        )
+        appendLog("Pairing reset; new passcode generated.")
+    }
+
+    private fun startGateway() {
+        acquireLocks()
+        val deviceId = prefs.getDeviceId()
+        val token = prefs.getGatewayAuthToken()
+        val pin = prefs.getGatewayPasscode()
+        val bound = prefs.isGatewayBound()
+        val localIp = resolveLocalIpv4Address()
+        val slots = SimStatusHelper.readSimSlots(this)
+        val primary = slots.firstOrNull { it.ready } ?: slots.firstOrNull()
+        val halReport = audioBridge.inspectCapabilities()
+        val checks = ActualChecklistHelper.runChecks(this)
+
+        udpCipher = UdpAudioCipher(token)
+
+        val pairing = PairingPayload(
+            deviceId = deviceId,
+            deviceName = Build.MODEL ?: "Actual Phone",
+            ip = localIp,
+            port = TrrnConstants.WS_PORT,
+            token = token,
+            pin = pin
+        )
+
+        _state.value = GatewayDashboardState(
+            running = true,
+            localIp = localIp,
+            deviceId = deviceId,
+            pairingPin = pin,
+            authToken = token,
+            pairingUri = pairing.toUriString(),
+            isBoundToActor = bound,
+            simReady = slots.any { it.ready },
+            simCarrier = primary?.carrier ?: "No SIM",
+            simSlots = slots,
+            rootGranted = checks.firstOrNull { it.id == "root" }?.ok == true,
+            captureAudioOutput = halReport.hasCaptureAudioOutput,
+            modifyAudioRouting = halReport.hasModifyAudioRouting,
+            audioHalStatus = halReport.halStatus.name,
+            audioDiagnostic = halReport.diagnosticMessage,
+            checklist = checks
+        )
+
+        appendLog("Actual Phone host started on $localIp")
+        startWebSocketServer()
+        startUdpRelay()
+        registerMdnsService(localIp, deviceId, primary?.carrier ?: "No SIM", halReport.halStatus.name)
+        observeTelecomAndSms()
+        startSimSignalPolling()
+    }
+
+    private fun startSimSignalPolling() {
+        simPollJob?.cancel()
+        simPollJob = serviceScope.launch {
+            while (isActive) {
+                delay(2500)
+                val nextSlots = SimStatusHelper.readSimSlots(this@GatewayForegroundService)
+                if (nextSlots != _state.value.simSlots) {
+                    val primary = nextSlots.firstOrNull { it.ready } ?: nextSlots.firstOrNull()
+                    _state.value = _state.value.copy(
+                        simSlots = nextSlots,
+                        simReady = nextSlots.any { it.ready },
+                        simCarrier = primary?.carrier ?: "No SIM"
+                    )
+                    broadcastHostStatus()
+                }
+            }
+        }
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireLocks() {
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SimpleCall::ActualHost")?.apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        @Suppress("DEPRECATION")
+        wifiLock = wifi?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "SimpleCall::WifiLock")?.apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+        multicastLock = wifi?.createMulticastLock("trrn_mdns_lock")?.apply {
+            setReferenceCounted(true)
+            acquire()
+        }
+    }
+
+    private fun startWebSocketServer() {
+        val server = TrrnWebSocketServer(InetSocketAddress(TrrnConstants.WS_PORT))
+        server.isReuseAddr = true
+        server.start()
+        wsServer = server
+    }
+
+    private fun startUdpRelay() {
+        serviceScope.launch {
+            runCatching {
+                val sock = DatagramSocket(TrrnConstants.UDP_PORT)
+                udpSocket = sock
+                val buffer = ByteArray(2048)
+                val packet = DatagramPacket(buffer, buffer.size)
+                while (true) {
+                    sock.receive(packet)
+                    lastTerminalUdpAddress = InetSocketAddress(packet.address, packet.port)
+                    val decoded = udpCipher?.decryptFrame(packet.data, packet.length) ?: continue
+                    audioBridge.writeRemoteUplinkPcm(decoded.second)
+                }
+            }.onFailure { err ->
+                appendLog("Voice channel stopped: ${err.message}")
+            }
+        }
+    }
+
+    private fun registerMdnsService(ip: String, deviceId: String, carrier: String, halStatus: String) {
+        val manager = getSystemService(NsdManager::class.java) ?: return
+        nsdManager = manager
+
+        val serviceInfo = NsdServiceInfo().apply {
+            serviceName = "SimpleCall-${Build.MODEL ?: deviceId}"
+            serviceType = TrrnConstants.MDNS_SERVICE_TYPE
+            port = TrrnConstants.WS_PORT
+            setAttribute("id", deviceId)
+            setAttribute("ip", ip)
+            setAttribute("udp", TrrnConstants.UDP_PORT.toString())
+            setAttribute("v", TrrnConstants.PROTOCOL_VERSION.toString())
+            setAttribute("carrier", carrier)
+            setAttribute("hal", halStatus)
+        }
+
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(info: NsdServiceInfo) {
+                _state.value = _state.value.copy(mdnsAdvertising = true)
+            }
+
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                _state.value = _state.value.copy(mdnsAdvertising = false)
+            }
+
+            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
+                _state.value = _state.value.copy(mdnsAdvertising = false)
+            }
+
+            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+        }
+        registrationListener = listener
+        runCatching {
+            manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+        }
+    }
+
+    private fun observeTelecomAndSms() {
+        serviceScope.launch {
+            TelecomStateRegistry.callState.collect { callState ->
+                val number = TelecomStateRegistry.activeNumber.value.orEmpty()
+                _state.value = _state.value.copy(callState = callState, activeNumber = number.ifBlank { null })
+                broadcastSignaling(
+                    SignalingEnvelope(
+                        type = "CALL_STATE",
+                        state = callState.name,
+                        number = number,
+                        simSlot = _state.value.activeSimSlot,
+                        timestamp = System.currentTimeMillis()
+                    )
+                )
+
+                if (callState == CallState.ACTIVE) {
+                    val report = audioBridge.startBridge(serviceScope) { pcmFrame ->
+                        val target = lastTerminalUdpAddress ?: return@startBridge
+                        val encrypted = udpCipher?.encryptFrame(
+                            pcmFrame,
+                            udpSequence.incrementAndGet(),
+                            (System.currentTimeMillis() and 0x7FFFFFFFL).toInt()
+                        ) ?: return@startBridge
+                        runCatching {
+                            udpSocket?.send(DatagramPacket(encrypted, encrypted.size, target))
+                        }
+                    }
+                    broadcastSignaling(
+                        SignalingEnvelope(
+                            type = "AUDIO_START",
+                            udpPort = TrrnConstants.UDP_PORT,
+                            sampleRate = TrrnConstants.SAMPLE_RATE_HZ,
+                            channels = TrrnConstants.CHANNELS,
+                            frameDurationMs = TrrnConstants.FRAME_DURATION_MS,
+                            encrypted = true,
+                            audioHalStatus = report.halStatus.name,
+                            audioDiagnostic = report.diagnosticMessage
+                        )
+                    )
+                } else if (callState == CallState.ENDED || callState == CallState.FAILED || callState == CallState.IDLE) {
+                    audioBridge.stopBridge()
+                    broadcastSignaling(SignalingEnvelope(type = "AUDIO_STOP", reason = callState.name))
+                }
+            }
+        }
+
+        serviceScope.launch {
+            SmsEventBus.events.collect { sms ->
+                appendLog("Text message received from ${sms.from}")
+                broadcastSignaling(
+                    SignalingEnvelope(
+                        type = "SMS_RECEIVED",
+                        from = sms.from,
+                        preview = sms.body,
+                        timestamp = sms.timestampMs
+                    )
+                )
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun placeCellularCall(rawNumber: String, requestedSlot: Int) {
+        val cleaned = EmergencyGuard.sanitize(rawNumber)
+        if (EmergencyGuard.isEmergencyNumber(cleaned)) {
+            appendLog("Blocked emergency number ($cleaned). Use normal phone dialer for emergencies.")
+            broadcastSignaling(
+                SignalingEnvelope(
+                    type = "ERROR",
+                    code = "EMERGENCY_NUMBER_BLOCKED",
+                    message = "Emergency numbers must be dialed directly from the phone."
+                )
+            )
+            TelecomStateRegistry.forceState(CallState.FAILED, cleaned)
+            return
+        }
+
+        val simSlot = requestedSlot.coerceIn(0, 1)
+        _state.value = _state.value.copy(activeSimSlot = simSlot)
+
+        val telecom = getSystemService(TelecomManager::class.java)
+        val extras = Bundle().apply {
+            SimStatusHelper.resolvePhoneAccountForSlot(this@GatewayForegroundService, simSlot)?.let { handle ->
+                putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
+            }
+        }
+
+        runCatching {
+            TelecomStateRegistry.forceState(CallState.DIALING, cleaned)
+            telecom.placeCall(Uri.fromParts("tel", cleaned, null), extras)
+            appendLog("Calling $cleaned via SIM ${simSlot + 1}")
+        }.onFailure { err ->
+            appendLog("Could not start call: ${err.message}")
+            TelecomStateRegistry.forceState(CallState.FAILED, cleaned)
+        }
+    }
+
+    private fun buildHostStatusEnvelope(): SignalingEnvelope {
+        val s = _state.value
+        return SignalingEnvelope(
+            type = "HOST_STATUS",
+            deviceId = s.deviceId,
+            deviceName = Build.MODEL ?: "Actual Phone",
+            simReady = s.simReady,
+            simCarrier = s.simCarrier,
+            simSlots = s.simSlots,
+            activeSimSlot = s.activeSimSlot,
+            rootGranted = s.rootGranted,
+            captureAudioOutput = s.captureAudioOutput,
+            modifyAudioRouting = s.modifyAudioRouting,
+            audioHalStatus = s.audioHalStatus,
+            audioDiagnostic = s.audioDiagnostic,
+            localIp = s.localIp,
+            connectedTerminals = s.connectedTerminals,
+            state = s.callState.name,
+            activeNumber = s.activeNumber
+        )
+    }
+
+    private fun broadcastHostStatus() {
+        if (authenticatedClients.isEmpty()) return
+        broadcastSignaling(buildHostStatusEnvelope())
+    }
+
+    private fun resolveLocalIpv4Address(): String {
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .flatMap { it.inetAddresses.toList() }
+                .firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
+                ?.hostAddress ?: "127.0.0.1"
+        }.getOrDefault("127.0.0.1")
+    }
+
+    private fun broadcastSignaling(envelope: SignalingEnvelope) {
+        val payload = TrrnJson.encode(envelope)
+        authenticatedClients.keys.forEach { ws ->
+            if (ws.isOpen) ws.send(payload)
+        }
+    }
+
+    private fun appendLog(entry: String) {
+        val updated = (listOf(entry) + _state.value.diagnosticsLog).take(40)
+        _state.value = _state.value.copy(diagnosticsLog = updated)
+    }
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.gateway_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        )
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(text: String): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Simple Call — Actual Phone")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setOngoing(true)
+            .build()
+    }
+
+    override fun onDestroy() {
+        simPollJob?.cancel()
+        audioBridge.stopBridge()
+        runCatching { wsServer?.stop(500) }
+        runCatching { udpSocket?.close() }
+        runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
+        runCatching { if (multicastLock?.isHeld == true) multicastLock?.release() }
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    inner class TrrnWebSocketServer(address: InetSocketAddress) : WebSocketServer(address) {
+        override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
+            conn.send(
+                TrrnJson.encode(
+                    SignalingEnvelope(
+                        type = "HELLO",
+                        deviceId = _state.value.deviceId,
+                        deviceName = Build.MODEL ?: "Actual Phone",
+                        role = "gateway",
+                        timestamp = System.currentTimeMillis()
+                    )
+                )
+            )
+        }
+
+        override fun onMessage(conn: WebSocket, message: String) {
+            val env = runCatching { TrrnJson.decode(message) }.getOrNull() ?: return
+            when (env.type) {
+                "AUTH" -> {
+                    val validToken = env.token != null && env.token == _state.value.authToken
+                    val validPin = env.pin != null && env.pin == _state.value.pairingPin
+                    if (validToken || validPin) {
+                        val clientId = env.deviceId ?: "Actor Phone"
+                        authenticatedClients[conn] = clientId
+                        prefs.setGatewayBound(true)
+                        _state.value = _state.value.copy(
+                            isBoundToActor = true,
+                            connectedTerminals = authenticatedClients.size,
+                            localIp = resolveLocalIpv4Address()
+                        )
+                        appendLog("Actor phone connected")
+                        conn.send(
+                            TrrnJson.encode(
+                                SignalingEnvelope(
+                                    type = "AUTH_OK",
+                                    deviceId = _state.value.deviceId,
+                                    sessionToken = _state.value.authToken,
+                                    udpPort = TrrnConstants.UDP_PORT
+                                )
+                            )
+                        )
+                        conn.send(TrrnJson.encode(buildHostStatusEnvelope()))
+                    } else {
+                        appendLog("Wrong passcode entered on Actor phone")
+                        conn.send(
+                            TrrnJson.encode(
+                                SignalingEnvelope(
+                                    type = "AUTH_ERROR",
+                                    code = "INVALID_CREDENTIALS",
+                                    message = "Wrong passcode. Check the 6-digit passcode on your Actual phone."
+                                )
+                            )
+                        )
+                    }
+                }
+                "DIAL" -> {
+                    if (!authenticatedClients.containsKey(conn)) {
+                        conn.send(TrrnJson.encode(SignalingEnvelope(type = "ERROR", code = "UNAUTHORIZED", message = "Phones are not paired yet.")))
+                        return
+                    }
+                    placeCellularCall(env.number.orEmpty(), env.simSlot ?: 0)
+                }
+                "HANGUP" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    TelecomStateRegistry.hangupActiveCall()
+                    TelecomStateRegistry.forceState(CallState.ENDED)
+                }
+                "HEARTBEAT" -> {
+                    conn.send(
+                        TrrnJson.encode(
+                            SignalingEnvelope(
+                                type = "HEARTBEAT",
+                                deviceId = _state.value.deviceId,
+                                seq = env.seq,
+                                timestamp = System.currentTimeMillis()
+                            )
+                        )
+                    )
+                }
+            }
+        }
+
+        override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
+            authenticatedClients.remove(conn)
+            _state.value = _state.value.copy(connectedTerminals = authenticatedClients.size)
+        }
+
+        override fun onError(conn: WebSocket?, ex: Exception) {
+            appendLog("Connection notice: ${ex.message}")
+        }
+
+        override fun onStart() {
+            appendLog("Waiting for Actor phone on same Wi-Fi or Hotspot")
+        }
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "trrn_gateway_channel"
+        private const val NOTIFICATION_ID = 47800
+    }
+}

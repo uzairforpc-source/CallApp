@@ -1,0 +1,412 @@
+package com.trrn.relay.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.trrn.relay.gateway.GatewayDashboardState
+import com.trrn.relay.gateway.SetupCheckItem
+
+@Composable
+fun AndroidSignalBars(
+    bars: Int,
+    networkType: String = "",
+    activeColor: Color = Color(0xFF0F172A),
+    inactiveColor: Color = Color(0xFFCBD5E1),
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        if (networkType.isNotBlank()) {
+            Text(
+                text = networkType,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = activeColor
+            )
+        }
+        Canvas(modifier = Modifier.size(width = 18.dp, height = 14.dp)) {
+            val totalBars = 4
+            val barWidth = size.width / (totalBars * 1.6f)
+            val gap = barWidth * 0.6f
+            for (i in 0 until totalBars) {
+                val fraction = (i + 1) / totalBars.toFloat()
+                val h = size.height * (0.28f + 0.72f * fraction)
+                val x = i * (barWidth + gap)
+                val y = size.height - h
+                drawRoundRect(
+                    color = if (i < bars) activeColor else inactiveColor,
+                    topLeft = Offset(x, y),
+                    size = Size(barWidth, h),
+                    cornerRadius = CornerRadius(2f, 2f)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GatewayDashboardScreen(
+    state: GatewayDashboardState,
+    onFixCheckItem: (SetupCheckItem) -> Unit,
+    onRecheckAll: () -> Unit,
+    onResetPairing: () -> Unit,
+    onSwitchRole: () -> Unit
+) {
+    var showSettings by remember { mutableStateOf(false) }
+
+    if (showSettings) {
+        Scaffold(
+            containerColor = Color(0xFFF8FAFC),
+            topBar = {
+                TopAppBar(
+                    title = { Text("Actual Phone Settings", fontWeight = FontWeight.SemiBold) },
+                    actions = {
+                        OutlinedButton(
+                            onClick = { showSettings = false },
+                            modifier = Modifier.padding(end = 12.dp)
+                        ) { Text("Done") }
+                    }
+                )
+            }
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Phone Connection", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = if (state.isBoundToActor) {
+                                "This phone is permanently paired with your Actor phone."
+                            } else {
+                                "Waiting for your Actor phone to enter the passcode."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF475569)
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onResetPairing()
+                                showSettings = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Unpair & Create New Passcode")
+                        }
+                    }
+                }
+
+                OutlinedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Setup & Role", fontWeight = FontWeight.SemiBold)
+                        OutlinedButton(
+                            onClick = {
+                                onRecheckAll()
+                                showSettings = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Check Root & Permissions Again")
+                        }
+                        Button(
+                            onClick = onSwitchRole,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0F172A))
+                        ) {
+                            Text("Switch Role (Actual / Actor)")
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    val allReady = state.checklist.isNotEmpty() && state.checklist.all { it.ok }
+
+    Scaffold(
+        containerColor = Color(0xFFF8FAFC),
+        topBar = {
+            TopAppBar(
+                title = { Text("Actual Phone", fontWeight = FontWeight.SemiBold) },
+                actions = {
+                    OutlinedButton(
+                        onClick = { showSettings = true },
+                        modifier = Modifier.padding(end = 12.dp)
+                    ) {
+                        Text("Settings")
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Unrooted Testing Notice when Root or Helper is missing
+            if (!state.rootGranted || !state.captureAudioOutput) {
+                item {
+                    Surface(
+                        color = Color(0xFFF0F9FF),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color(0xFFBAE6FD)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Testing without Root: Dialing, SIM 1/2 switching, signal bars & SMS alerts work while open, but Root + Magisk Helper is required to send call voice audio.",
+                            modifier = Modifier.padding(14.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF0C4A6E)
+                        )
+                    }
+                }
+            }
+
+            state.statusNote?.let { note ->
+                item {
+                    Surface(
+                        color = Color(0xFFFEF3C7),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color(0xFFFDE68A)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = note,
+                            modifier = Modifier.padding(14.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF92400E)
+                        )
+                    }
+                }
+            }
+
+            // Passcode & Pairing Card
+            item {
+                OutlinedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        if (state.isBoundToActor) {
+                            Text(
+                                text = if (state.connectedTerminals > 0) "Actor Phone Connected" else "Paired & Running in Background",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF15803D)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Your phones are permanently linked. You do not need to enter a passcode again.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF475569)
+                            )
+                            if (state.callState.name != "IDLE") {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = "Current Call (SIM ${state.activeSimSlot + 1}): ${state.callState.name} ${state.activeNumber.orEmpty()}".trim(),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = Color(0xFF0F172A)
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "Passcode for Your Actor Phone",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFF64748B)
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = state.pairingPin,
+                                style = MaterialTheme.typography.displaySmall,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF0F172A)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Connect both phones to the same Wi-Fi or Hotspot, open Actor on your other phone, and enter this passcode once.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF475569)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Live Dual-SIM Cards with Real-time Signal Bars
+            if (state.simSlots.isNotEmpty()) {
+                item {
+                    OutlinedCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("SIM Cards & Live Signal", fontWeight = FontWeight.SemiBold, color = Color(0xFF0F172A))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                state.simSlots.forEach { sim ->
+                                    Surface(
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = Color(0xFFF8FAFC),
+                                        border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(12.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(sim.label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                                Text(
+                                                    text = sim.carrier,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = if (sim.ready) Color(0xFF475569) else Color(0xFF94A3B8)
+                                                )
+                                            }
+                                            AndroidSignalBars(
+                                                bars = sim.signalBars,
+                                                networkType = sim.networkType,
+                                                activeColor = if (sim.ready) Color(0xFF16A34A) else Color(0xFF94A3B8)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Verification Checklist
+            item {
+                OutlinedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (allReady) "Everything Ready" else "Setup Checks",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF0F172A)
+                            )
+                            OutlinedButton(onClick = onRecheckAll) {
+                                Text("Refresh")
+                            }
+                        }
+
+                        state.checklist.forEachIndexed { idx, item ->
+                            if (idx > 0) HorizontalDivider(color = Color(0xFFF1F5F9))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Text(
+                                        text = if (item.ok) "✓" else "✗",
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (item.ok) Color(0xFF16A34A) else Color(0xFFDC2626),
+                                        modifier = Modifier.padding(end = 10.dp)
+                                    )
+                                    Column {
+                                        Text(
+                                            text = item.title,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color(0xFF0F172A),
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                        Text(
+                                            text = item.fixHint,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (item.ok) Color(0xFF64748B) else Color(0xFFB45309)
+                                        )
+                                    }
+                                }
+
+                                if (!item.ok && item.actionLabel != null) {
+                                    Button(
+                                        onClick = { onFixCheckItem(item) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0F172A))
+                                    ) {
+                                        Text(item.actionLabel)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

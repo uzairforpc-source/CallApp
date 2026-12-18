@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Simple Call</string>
+    <string name="gateway_channel_name">Simple Call Background Service</string>
+</resources>
