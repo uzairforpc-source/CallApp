@@ -7,9 +7,9 @@ on:
 
 jobs:
   build-ios-ipa:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Show Xcode version
         run: xcodebuild -version
@@ -55,7 +55,7 @@ jobs:
           zip -r SimpleCallActor-SideStore.ipa Payload
 
       - name: Upload SideStore IPA artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Phone-SideStore-ipa
           path: ios/SimpleCallActor/SimpleCallActor-SideStore.ipa
