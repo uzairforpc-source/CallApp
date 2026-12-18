@@ -163,6 +163,13 @@ export type SignalingMessage =
       reason?: string;
     }
   | {
+      type: 'INCOMING_ACK';
+      deviceId: string;
+      number?: string;
+      simSlot?: number;
+      requestId?: string;
+    }
+  | {
       type: 'CALL_STATE';
       state: CallState;
       number: string;

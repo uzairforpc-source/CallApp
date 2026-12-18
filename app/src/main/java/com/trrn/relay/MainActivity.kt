@@ -119,6 +119,11 @@ class MainActivity : ComponentActivity() {
                                         gatewayService?.setStatusNote(msg)
                                         gatewayService?.refreshChecklist()
                                     }
+                                    "dialer" -> {
+                                        val (_, msg) = ActualChecklistHelper.requestDefaultDialerViaRootOrSystem(this@MainActivity)
+                                        gatewayService?.setStatusNote(msg)
+                                        gatewayService?.refreshChecklist()
+                                    }
                                     "permissions" -> {
                                         requestPermissionsForRole(AppRole.GATEWAY)
                                     }

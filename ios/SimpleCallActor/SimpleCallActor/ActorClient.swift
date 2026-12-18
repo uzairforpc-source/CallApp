@@ -34,6 +34,8 @@ final class ActorClient: ObservableObject {
 
     @Published var bluetoothWakeEnabled: Bool = true
     @Published var bluetoothStatusText: String = "Bluetooth Auto-Wake ready."
+    @Published var callKitEnabled: Bool = true
+    @Published var keepAliveWhileLocked: Bool = true
 
     @Published var discoveredHostIp: String? = nil
     @Published var manualHostIp: String = ""
@@ -59,6 +61,7 @@ final class ActorClient: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var audioBridge: IosUdpAudioBridge?
     private let bluetoothWake = BluetoothWakeHelper()
+    private let callKit = CallKitManager.shared
     private var activeSessionToken: String?
     private var activeHostAddress: String?
     private var activeRequestId: String?
@@ -81,6 +84,8 @@ final class ActorClient: ObservableObject {
         static let simSlot = "actor_selected_sim"
         static let aecEnabled = "actor_aec_enabled"
         static let btWakeEnabled = "actor_bt_wake_enabled"
+        static let callKitEnabled = "actor_callkit_enabled"
+        static let keepAliveWhileLocked = "actor_keep_alive_locked"
     }
 
     init() {
@@ -102,6 +107,12 @@ final class ActorClient: ObservableObject {
         }
         if defaults.object(forKey: Keys.btWakeEnabled) != nil {
             self.bluetoothWakeEnabled = defaults.bool(forKey: Keys.btWakeEnabled)
+        }
+        if defaults.object(forKey: Keys.callKitEnabled) != nil {
+            self.callKitEnabled = defaults.bool(forKey: Keys.callKitEnabled)
+        }
+        if defaults.object(forKey: Keys.keepAliveWhileLocked) != nil {
+            self.keepAliveWhileLocked = defaults.bool(forKey: Keys.keepAliveWhileLocked)
         }
         if let raw = defaults.data(forKey: Keys.recents),
            let decoded = try? JSONDecoder().decode([RecentCallEntry].self, from: raw) {
@@ -146,9 +157,39 @@ final class ActorClient: ObservableObject {
                 self.startDiscovery()
             }
         }
+        callKit.onAnswerCall = { [weak self] _ in
+            guard let self else { return }
+            self.answerIncomingCall(fromCallKit: true)
+        }
+        callKit.onEndCall = { [weak self] _ in
+            guard let self else { return }
+            if self.callState == .ringing && self.callDirection == "in" {
+                self.rejectIncomingCall(fromCallKit: true)
+            } else if self.callState != .idle {
+                self.hangupCall(bypassDebounce: true, fromCallKit: true)
+            }
+        }
+        callKit.onSetMuted = { [weak self] _, isMuted in
+            guard let self else { return }
+            self.muted = isMuted
+            self.audioBridge?.setMuted(isMuted)
+        }
+        callKit.onAudioSessionActivated = { [weak self] in
+            BackgroundKeepAlive.shared.pauseForCall()
+            guard let self, self.callState == .active else { return }
+            self.audioBridge?.setMuted(self.muted)
+        }
+        callKit.onAudioSessionDeactivated = { [weak self] in
+            guard let self else { return }
+            if self.isBound && self.keepAliveWhileLocked && self.callState == .idle {
+                BackgroundKeepAlive.shared.resumeAfterCall()
+            }
+        }
+
         if isBound && bluetoothWakeEnabled {
             bluetoothWake.start()
         }
+        BackgroundKeepAlive.shared.setEnabled(isBound && keepAliveWhileLocked)
     }
 
     func handleAppBecameActive() {
@@ -174,6 +215,17 @@ final class ActorClient: ObservableObject {
         }
     }
 
+    func toggleCallKit(_ enabled: Bool) {
+        callKitEnabled = enabled
+        defaults.set(enabled, forKey: Keys.callKitEnabled)
+    }
+
+    func toggleKeepAliveWhileLocked(_ enabled: Bool) {
+        keepAliveWhileLocked = enabled
+        defaults.set(enabled, forKey: Keys.keepAliveWhileLocked)
+        BackgroundKeepAlive.shared.setEnabled(isBound && enabled)
+    }
+
     func shutdown() {
         pathMonitor?.cancel()
         browser?.cancel()
@@ -182,6 +234,8 @@ final class ActorClient: ObservableObject {
         durationTask?.cancel()
         reconnectTask?.cancel()
         bluetoothWake.stop()
+        BackgroundKeepAlive.shared.setEnabled(false)
+        callKit.reportCallEnded(reason: .remoteEnded)
         NotificationHelper.shared.stopRingtone()
         NotificationHelper.shared.clearIncomingCallNotification()
         closeSocketOnly()
@@ -197,6 +251,7 @@ final class ActorClient: ObservableObject {
     func toggleMute() {
         muted.toggle()
         audioBridge?.setMuted(muted)
+        callKit.requestSetMutedFromApp(muted)
     }
 
     func toggleSpeaker() {
@@ -692,6 +747,7 @@ final class ActorClient: ObservableObject {
             if bluetoothWakeEnabled {
                 bluetoothWake.start()
             }
+            BackgroundKeepAlive.shared.setEnabled(keepAliveWhileLocked)
             // Automatically sync all contacts, SMS history, and call log on connect
             syncAllDataSilently()
 
@@ -748,18 +804,43 @@ final class ActorClient: ObservableObject {
             if nextState == .ringing && callDirection == "in" && prevState != .ringing {
                 callStartedAt = Date()
                 callState = .ringing
-                NotificationHelper.shared.startRingtone()
+                BackgroundKeepAlive.shared.pauseForCall()
+                // Immediately acknowledge so Actual Android phone stays silent instead of falling back to local ring
+                sendEnvelope(
+                    SignalingEnvelope(
+                        type: "INCOMING_ACK",
+                        deviceId: deviceId,
+                        number: activeNumber,
+                        simSlot: selectedSimSlot,
+                        requestId: activeRequestId
+                    )
+                )
                 let callerLabel = contactName(for: activeNumber) ?? activeNumber
-                NotificationHelper.shared.notifyIncomingCall(caller: callerLabel, simLabel: "SIM \(selectedSimSlot + 1)")
+                if callKitEnabled {
+                    callKit.reportIncomingCall(handle: activeNumber, displayName: callerLabel) { error in
+                        if error != nil {
+                            NotificationHelper.shared.startRingtone()
+                            NotificationHelper.shared.notifyIncomingCall(caller: callerLabel, simLabel: "SIM \(self.selectedSimSlot + 1)")
+                        }
+                    }
+                } else {
+                    NotificationHelper.shared.startRingtone()
+                    NotificationHelper.shared.notifyIncomingCall(caller: callerLabel, simLabel: "SIM \(selectedSimSlot + 1)")
+                }
             } else if nextState == .active && prevState != .active {
                 NotificationHelper.shared.stopRingtone()
                 NotificationHelper.shared.clearIncomingCallNotification()
+                BackgroundKeepAlive.shared.pauseForCall()
                 callStartedAt = Date()
                 callState = .active
+                if callDirection == "out" {
+                    callKit.reportOutgoingCallConnected()
+                }
                 startCallTimer()
             } else if nextState == .idle || nextState == .ended || nextState == .failed {
                 NotificationHelper.shared.stopRingtone()
                 NotificationHelper.shared.clearIncomingCallNotification()
+                callKit.reportCallEnded(reason: nextState == .failed ? .failed : .remoteEnded)
                 let wasIncomingMissed = (callDirection == "in" && prevState == .ringing)
                 if wasIncomingMissed && !activeNumber.isEmpty {
                     missedCallsCount += 1
@@ -781,6 +862,9 @@ final class ActorClient: ObservableObject {
                 callDirection = "out"
                 activeRequestId = nil
                 callState = .idle
+                if isBound && keepAliveWhileLocked {
+                    BackgroundKeepAlive.shared.resumeAfterCall()
+                }
                 if nextState == .failed {
                     errorBanner = env.reason ?? "Call could not be completed."
                 }
@@ -882,6 +966,7 @@ final class ActorClient: ObservableObject {
         NotificationHelper.shared.clearIncomingCallNotification()
         audioBridge?.stop()
         audioBridge = nil
+        callKit.reportCallEnded(reason: .failed)
         if callState != .idle {
             if !activeNumber.isEmpty {
                 recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec, callType: callDirection == "in" ? "missed" : "outgoing")
@@ -892,6 +977,9 @@ final class ActorClient: ObservableObject {
             callDurationSec = 0
             activeRequestId = nil
             errorBanner = "Connection lost — call ended safely on this phone."
+        }
+        if isBound && keepAliveWhileLocked {
+            BackgroundKeepAlive.shared.resumeAfterCall()
         }
         // Mark any in-flight 'sending' SMS as 'failed' so Retry appears cleanly
         var updatedSending = false
@@ -957,6 +1045,10 @@ final class ActorClient: ObservableObject {
         callStartedAt = Date()
         callDurationSec = 0
         callState = .dialing
+        BackgroundKeepAlive.shared.pauseForCall()
+        if callKitEnabled {
+            callKit.reportOutgoingCallConnecting(handle: cleaned, displayName: contactName(for: cleaned) ?? cleaned)
+        }
         sendEnvelope(
             SignalingEnvelope(
                 type: "DIAL",
@@ -997,18 +1089,27 @@ final class ActorClient: ObservableObject {
         ussdSession = nil
     }
 
-    func answerIncomingCall() {
+    func answerIncomingCall(fromCallKit: Bool = false) {
+        guard callState != .active else { return }
         NotificationHelper.shared.stopRingtone()
         NotificationHelper.shared.clearIncomingCallNotification()
+        BackgroundKeepAlive.shared.pauseForCall()
         callStartedAt = Date()
+        if !fromCallKit && callKit.hasActiveCall {
+            callKit.reportCallConnectedFromRemote()
+        }
         sendEnvelope(SignalingEnvelope(type: "ANSWER", deviceId: deviceId, requestId: activeRequestId))
         callState = .active
         startCallTimer()
     }
 
-    func rejectIncomingCall() {
+    func rejectIncomingCall(fromCallKit: Bool = false) {
+        guard callState != .idle else { return }
         NotificationHelper.shared.stopRingtone()
         NotificationHelper.shared.clearIncomingCallNotification()
+        if !fromCallKit && callKit.hasActiveCall {
+            callKit.requestEndCallFromApp()
+        }
         sendEnvelope(SignalingEnvelope(type: "REJECT", deviceId: deviceId, requestId: activeRequestId, reason: "user_declined"))
         if !activeNumber.isEmpty {
             recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: 0, callType: "rejected")
@@ -1022,9 +1123,13 @@ final class ActorClient: ObservableObject {
         activeRequestId = nil
         callState = .idle
         callDurationSec = 0
+        if isBound && keepAliveWhileLocked {
+            BackgroundKeepAlive.shared.resumeAfterCall()
+        }
     }
 
-    func hangupCall(bypassDebounce: Bool = false) {
+    func hangupCall(bypassDebounce: Bool = false, fromCallKit: Bool = false) {
+        guard callState != .idle else { return }
         let now = Date()
         // Prevent accidental butt-dial / double-tap bounce right after connect
         if !bypassDebounce && (now.timeIntervalSince(callStartedAt) < 0.4 || now.timeIntervalSince(lastHangupAt) < 0.6) {
@@ -1034,6 +1139,9 @@ final class ActorClient: ObservableObject {
 
         NotificationHelper.shared.stopRingtone()
         NotificationHelper.shared.clearIncomingCallNotification()
+        if !fromCallKit && callKit.hasActiveCall {
+            callKit.requestEndCallFromApp()
+        }
         sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: deviceId, requestId: activeRequestId, reason: "user_hangup"))
         if !activeNumber.isEmpty {
             recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec, callType: callDirection == "in" ? "incoming" : "outgoing")
@@ -1047,11 +1155,16 @@ final class ActorClient: ObservableObject {
         activeRequestId = nil
         callState = .idle
         callDurationSec = 0
+        if isBound && keepAliveWhileLocked {
+            BackgroundKeepAlive.shared.resumeAfterCall()
+        }
     }
 
     func unpairPhones() {
         isManualUnpair = true
         bluetoothWake.stop()
+        BackgroundKeepAlive.shared.setEnabled(false)
+        callKit.reportCallEnded(reason: .remoteEnded)
         reconnectTask?.cancel()
         autoSyncTask?.cancel()
         closeSocketOnly()

@@ -25,6 +25,12 @@ object TelecomStateRegistry {
     val activeRequestId: StateFlow<String?> = _activeRequestId.asStateFlow()
 
     @Volatile
+    var isActorConnected: Boolean = false
+
+    @Volatile
+    private var activeService: TrrnInCallService? = null
+
+    @Volatile
     private var activeCall: Call? = null
 
     @Volatile
@@ -36,7 +42,27 @@ object TelecomStateRegistry {
     @Volatile
     private var callbackRef: Call.Callback? = null
 
-    fun attachCall(call: Call) {
+    fun setServiceRef(service: TrrnInCallService?) {
+        activeService = service
+    }
+
+    fun setMuted(muted: Boolean) {
+        runCatching { activeService?.setMuted(muted) }
+    }
+
+    @Suppress("DEPRECATION")
+    fun setSpeaker(enabled: Boolean) {
+        runCatching {
+            val route = if (enabled) {
+                android.telecom.CallAudioState.ROUTE_SPEAKER
+            } else {
+                android.telecom.CallAudioState.ROUTE_EARPIECE
+            }
+            activeService?.setAudioRoute(route)
+        }
+    }
+
+    fun attachCall(call: Call, context: Context? = null) {
         activeCall?.let { old ->
             callbackRef?.let { cb -> runCatching { old.unregisterCallback(cb) } }
         }
@@ -51,8 +77,23 @@ object TelecomStateRegistry {
         } else if (state == Call.STATE_RINGING) {
             _callDirection.value = "in"
         }
+        if (_callDirection.value == "in" || state == Call.STATE_RINGING) {
+            _activeRequestId.value = java.util.UUID.randomUUID().toString()
+        }
         lastCallStartMs = System.currentTimeMillis()
         updateFromAndroidState(state)
+
+        // When Actor is connected, NEVER wake the screen or open a call UI on this phone.
+        // Only open NormalCallActivity when disconnected so this phone still works normally.
+        if (!isActorConnected && context != null) {
+            runCatching {
+                val intent = android.content.Intent(context, NormalCallActivity::class.java).apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                context.startActivity(intent)
+            }
+        }
+
         val cb = object : Call.Callback() {
             override fun onStateChanged(call: Call, newState: Int) {
                 if (activeCall == call) {
@@ -173,9 +214,20 @@ object TelecomStateRegistry {
 }
 
 class TrrnInCallService : InCallService() {
+    override fun onCreate() {
+        super.onCreate()
+        TelecomStateRegistry.setServiceRef(this)
+    }
+
+    override fun onDestroy() {
+        TelecomStateRegistry.setServiceRef(null)
+        super.onDestroy()
+    }
+
     override fun onCallAdded(call: Call) {
         super.onCallAdded(call)
-        TelecomStateRegistry.attachCall(call)
+        TelecomStateRegistry.setServiceRef(this)
+        TelecomStateRegistry.attachCall(call, this)
     }
 
     override fun onCallRemoved(call: Call) {

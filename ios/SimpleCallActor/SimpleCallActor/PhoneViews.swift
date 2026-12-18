@@ -1173,7 +1173,15 @@ struct IosSettingsView: View {
                     }
                 }
 
-                Section("Notifications & Call Audio") {
+                Section(header: Text("Lock Screen & Call Audio"), footer: Text("CallKit shows the native full-screen iPhone call screen with your default ringtone even while locked. Keep Connection Awake keeps the local Wi-Fi link active while locked (pauses during calls and mixes silently with media). If the iPhone is unreachable for 2 seconds, your Actual Android phone rings normally.")) {
+                    Toggle("Native iPhone Call Screen (CallKit)", isOn: Binding(
+                        get: { client.callKitEnabled },
+                        set: { client.toggleCallKit($0) }
+                    ))
+                    Toggle("Keep Connection Awake While Locked", isOn: Binding(
+                        get: { client.keepAliveWhileLocked },
+                        set: { client.toggleKeepAliveWhileLocked($0) }
+                    ))
                     Button("Enable Notifications (Messages & Calls)") {
                         client.requestNotificationPermission()
                     }
@@ -1185,7 +1193,7 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.4.0")
+                    LabeledContent("Version", value: "1.5.0")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

@@ -4,11 +4,14 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -112,6 +115,10 @@ class GatewayForegroundService : Service() {
     private var callLogObserver: ContentObserver? = null
     private var smsSyncJob: Job? = null
     private var callLogSyncJob: Job? = null
+    private var incomingAckJob: Job? = null
+    @Volatile private var pendingIncomingAckId: String? = null
+    @Volatile private var incomingAckReceived: Boolean = false
+    @Volatile private var fallbackRingtone: Ringtone? = null
 
     private val authenticatedClients = ConcurrentHashMap<WebSocket, String>()
     private var lastTerminalUdpAddress: InetSocketAddress? = null
@@ -193,6 +200,7 @@ class GatewayForegroundService : Service() {
         bluetoothWakeHelper?.stop()
         authenticatedClients.keys.forEach { runCatching { it.close() } }
         authenticatedClients.clear()
+        TelecomStateRegistry.isActorConnected = false
         val (newToken, newCode) = prefs.resetGatewayBinding()
         udpCipher = UdpAudioCipher(newToken)
         val localIp = resolveLocalIpv4Address()
@@ -473,6 +481,18 @@ class GatewayForegroundService : Service() {
                     )
                 )
 
+                if (callState == CallState.RINGING && dir == "in") {
+                    // Keep Actual phone silent while forwarding incoming call to Actor
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        runCatching {
+                            getSystemService(TelecomManager::class.java)?.silenceRinger()
+                        }
+                    }
+                    startIncomingAckWatchdog(reqId ?: "", number)
+                } else {
+                    cancelIncomingAckAndFallbackRing()
+                }
+
                 if (callState == CallState.ACTIVE) {
                     val report = audioBridge.startBridge(serviceScope) { pcmFrame ->
                         val target = lastTerminalUdpAddress ?: return@startBridge
@@ -646,6 +666,7 @@ class GatewayForegroundService : Service() {
 
         val telecom = getSystemService(TelecomManager::class.java)
         val extras = Bundle().apply {
+            putBoolean(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, false)
             SimStatusHelper.resolvePhoneAccountForSlot(this@GatewayForegroundService, simSlot)?.let { handle ->
                 putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle)
             }
@@ -654,7 +675,7 @@ class GatewayForegroundService : Service() {
         runCatching {
             TelecomStateRegistry.prepareOutgoingCall(cleaned, requestId)
             telecom.placeCall(Uri.fromParts("tel", cleaned, null), extras)
-            appendLog("Calling $cleaned via SIM ${simSlot + 1}")
+            appendLog("Calling $cleaned silently in background via SIM ${simSlot + 1}")
         }.onFailure { err ->
             appendLog("Could not start call: ${err.message}")
             TelecomStateRegistry.forceState(CallState.FAILED, cleaned)
@@ -709,13 +730,94 @@ class GatewayForegroundService : Service() {
         _state.value = _state.value.copy(diagnosticsLog = updated)
     }
 
+    private fun startIncomingAckWatchdog(requestId: String, number: String) {
+        cancelIncomingAckAndFallbackRing()
+        pendingIncomingAckId = requestId
+        incomingAckReceived = false
+        incomingAckJob = serviceScope.launch {
+            delay(2200L)
+            if (!incomingAckReceived &&
+                TelecomStateRegistry.callState.value == CallState.RINGING &&
+                (requestId.isEmpty() || TelecomStateRegistry.activeRequestId.value == requestId)
+            ) {
+                appendLog("No response from Actor phone within 2s — ringing normally on this phone.")
+                triggerLocalFallbackRing(number)
+            }
+        }
+    }
+
+    private fun handleIncomingAck(requestId: String?) {
+        val matches = pendingIncomingAckId.isNullOrEmpty() || requestId.isNullOrEmpty() || requestId == pendingIncomingAckId
+        if (matches) {
+            incomingAckReceived = true
+            cancelIncomingAckAndFallbackRing()
+            appendLog("Actor phone acknowledged incoming call.")
+        }
+    }
+
+    private fun triggerLocalFallbackRing(number: String) {
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            val display = number.ifBlank { "Incoming Call" }
+            val openIntent = Intent(this, NormalCallActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            val pi = PendingIntent.getActivity(
+                this,
+                0,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(this, FALLBACK_CHANNEL_ID)
+                .setContentTitle("Incoming Call (Actor Unreachable)")
+                .setContentText(display)
+                .setSmallIcon(android.R.drawable.sym_call_incoming)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(FALLBACK_NOTIFICATION_ID, notif)
+        }
+        runCatching {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            val ringtone = RingtoneManager.getRingtone(this, uri)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                ringtone?.isLooping = true
+            }
+            fallbackRingtone = ringtone
+            ringtone?.play()
+        }
+    }
+
+    private fun cancelIncomingAckAndFallbackRing() {
+        incomingAckJob?.cancel()
+        incomingAckJob = null
+        pendingIncomingAckId = null
+        runCatching { fallbackRingtone?.stop() }
+        fallbackRingtone = null
+        runCatching {
+            getSystemService(NotificationManager::class.java).cancel(FALLBACK_NOTIFICATION_ID)
+        }
+    }
+
     private fun createNotificationChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
             getString(R.string.gateway_channel_name),
             NotificationManager.IMPORTANCE_LOW
         )
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        nm.createNotificationChannel(channel)
+
+        val fallbackChannel = NotificationChannel(
+            FALLBACK_CHANNEL_ID,
+            "Incoming Call Safety Fallback",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Rings this phone normally if your Actor iPhone does not acknowledge an incoming call within 2 seconds."
+        }
+        nm.createNotificationChannel(fallbackChannel)
     }
 
     private fun buildNotification(text: String): Notification {
@@ -728,9 +830,11 @@ class GatewayForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        TelecomStateRegistry.isActorConnected = false
         simPollJob?.cancel()
         smsSyncJob?.cancel()
         callLogSyncJob?.cancel()
+        cancelIncomingAckAndFallbackRing()
         bluetoothWakeHelper?.stop()
         runCatching { smsObserver?.let { contentResolver.unregisterContentObserver(it) } }
         runCatching { callLogObserver?.let { contentResolver.unregisterContentObserver(it) } }
@@ -770,6 +874,7 @@ class GatewayForegroundService : Service() {
                     if (validToken || validPin) {
                         val clientId = env.deviceId ?: "Actor Phone"
                         authenticatedClients[conn] = clientId
+                        TelecomStateRegistry.isActorConnected = true
                         prefs.setGatewayBound(true)
                         _state.value = _state.value.copy(
                             isBoundToActor = true,
@@ -823,13 +928,19 @@ class GatewayForegroundService : Service() {
                     if (!authenticatedClients.containsKey(conn)) return
                     executeUssdRequest(env.ussdCode ?: env.number.orEmpty(), env.simSlot ?: 0, env.requestId)
                 }
+                "INCOMING_ACK" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    handleIncomingAck(env.requestId)
+                }
                 "ANSWER" -> {
                     if (!authenticatedClients.containsKey(conn)) return
+                    cancelIncomingAckAndFallbackRing()
                     TelecomStateRegistry.answerIncomingCall()
                     appendLog("Incoming call answered from Actor phone.")
                 }
                 "REJECT" -> {
                     if (!authenticatedClients.containsKey(conn)) return
+                    cancelIncomingAckAndFallbackRing()
                     TelecomStateRegistry.rejectIncomingCall(this@GatewayForegroundService)
                     appendLog("Incoming call declined from Actor phone.")
                 }
@@ -914,6 +1025,7 @@ class GatewayForegroundService : Service() {
 
         override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
             authenticatedClients.remove(conn)
+            TelecomStateRegistry.isActorConnected = authenticatedClients.isNotEmpty()
             _state.value = _state.value.copy(connectedTerminals = authenticatedClients.size)
         }
 
@@ -928,6 +1040,8 @@ class GatewayForegroundService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "trrn_gateway_channel"
+        private const val FALLBACK_CHANNEL_ID = "trrn_fallback_calls"
         private const val NOTIFICATION_ID = 47800
+        private const val FALLBACK_NOTIFICATION_ID = 47801
     }
 }

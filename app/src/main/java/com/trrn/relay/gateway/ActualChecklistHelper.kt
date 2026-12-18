@@ -1,6 +1,7 @@
 package com.trrn.relay.gateway
 
 import android.Manifest
+import android.app.role.RoleManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -8,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import java.io.File
@@ -27,6 +29,7 @@ object ActualChecklistHelper {
         val simOk = hasActiveSim(context)
         val permsOk = hasRuntimePermissions(context)
         val bgOk = isBackgroundAlwaysAllowed(context)
+        val dialerOk = isDefaultDialer(context)
 
         return listOf(
             SetupCheckItem(
@@ -48,6 +51,17 @@ object ActualChecklistHelper {
                     "Grant Root access first, then install the Helper module."
                 },
                 actionLabel = if (moduleOk) null else if (rootOk) "Install Helper" else "Recheck"
+            ),
+            SetupCheckItem(
+                id = "dialer",
+                title = "Silent Background Calls",
+                ok = dialerOk,
+                fixHint = if (dialerOk) {
+                    "Calls run silently in the background without waking the screen or opening the dialer."
+                } else {
+                    "Set Simple Call as Default Phone so Actor calls stay hidden in the background."
+                },
+                actionLabel = if (dialerOk) null else "Set Silent Dialer"
             ),
             SetupCheckItem(
                 id = "sim",
@@ -117,6 +131,51 @@ object ActualChecklistHelper {
     fun isBackgroundAlwaysAllowed(context: Context): Boolean {
         val pm = context.getSystemService(PowerManager::class.java) ?: return true
         return pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
+
+    fun isDefaultDialer(context: Context): Boolean {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = context.getSystemService(RoleManager::class.java)
+                rm?.isRoleHeld(RoleManager.ROLE_DIALER) == true
+            } else {
+                val tm = context.getSystemService(TelecomManager::class.java)
+                tm?.defaultDialerPackage == context.packageName
+            }
+        }.getOrDefault(false)
+    }
+
+    fun requestDefaultDialerViaRootOrSystem(context: Context): Pair<Boolean, String> {
+        val pkg = context.packageName
+        val rootOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val proc = ProcessBuilder("su", "-c", "cmd role add-role-holder android.app.role.DIALER $pkg").start()
+                proc.waitFor() == 0
+            }.getOrDefault(false)
+        } else {
+            runCatching {
+                val proc = ProcessBuilder("su", "-c", "telecom set-default-dialer $pkg").start()
+                proc.waitFor() == 0
+            }.getOrDefault(false)
+        }
+
+        if (rootOk && isDefaultDialer(context)) {
+            return true to "Silent background call mode is active."
+        }
+
+        runCatching {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = context.getSystemService(RoleManager::class.java)
+                rm?.createRequestRoleIntent(RoleManager.ROLE_DIALER)
+            } else {
+                Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER).apply {
+                    putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, pkg)
+                }
+            }
+            intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (intent != null) context.startActivity(intent)
+        }
+        return isDefaultDialer(context) to "Select Simple Call as Default Phone to keep calls hidden in the background."
     }
 
     fun allowBackgroundViaRootOrSettings(context: Context): Boolean {
