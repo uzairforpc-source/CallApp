@@ -17,7 +17,18 @@ object SmsEventBus {
     private val _events = MutableSharedFlow<InboundSmsEvent>(extraBufferCapacity = 16)
     val events = _events.asSharedFlow()
 
+    @Volatile private var lastKey: String = ""
+    @Volatile private var lastEmitMs: Long = 0L
+
     fun emit(event: InboundSmsEvent) {
+        val normalizedBody = event.body.trim()
+        val key = "${event.from.filter { it.isDigit() }.takeLast(10).ifEmpty { event.from }}|$normalizedBody"
+        val now = System.currentTimeMillis()
+        if (key == lastKey && now - lastEmitMs < 4_000L) {
+            return
+        }
+        lastKey = key
+        lastEmitMs = now
         _events.tryEmit(event)
     }
 }
@@ -30,11 +41,12 @@ class SmsReceiver : BroadcastReceiver() {
 
         val sender = messages.firstOrNull()?.originatingAddress ?: "Unknown"
         val body = messages.joinToString("") { it.messageBody.orEmpty() }
+        val ts = messages.firstOrNull()?.timestampMillis?.takeIf { it > 0L } ?: System.currentTimeMillis()
         SmsEventBus.emit(
             InboundSmsEvent(
                 from = sender,
-                body = body.take(160),
-                timestampMs = System.currentTimeMillis()
+                body = body.take(1600),
+                timestampMs = ts
             )
         )
     }

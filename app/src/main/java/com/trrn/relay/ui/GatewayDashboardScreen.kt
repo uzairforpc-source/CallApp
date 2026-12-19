@@ -22,6 +22,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -97,10 +98,14 @@ fun GatewayDashboardScreen(
     onDismissUssd: () -> Unit = {},
     onToggleMuteHardware: (Boolean) -> Unit = {},
     onToggleVirtualHeadphone: (Boolean) -> Unit = {},
+    onToggleAutoNetwork: (Boolean) -> Unit = {},
+    onSaveHotspotConfig: (String, String) -> Unit = { _, _ -> },
     onInstallApkUpdate: () -> Unit = {},
     onUpgradeModule: () -> Unit = {}
 ) {
     var showSettings by remember { mutableStateOf(false) }
+    var hotspotSsidDraft by remember(state.hotspotSsid) { mutableStateOf(state.hotspotSsid) }
+    var hotspotPassDraft by remember(state.hotspotPassword) { mutableStateOf(state.hotspotPassword) }
 
     if (showSettings) {
         Scaffold(
@@ -183,6 +188,68 @@ fun GatewayDashboardScreen(
                     border = BorderStroke(1.dp, Color(0xFFE2E8F0))
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Smart Wi-Fi & Hotspot Auto-Connect", fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Text("Auto-Reconnect Shared Wi-Fi / Hotspot", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "When disconnected, turns Wi-Fi on and reconnects to your last shared Wi-Fi. If unavailable, opens Hotspot and signals iPhone over Bluetooth.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF475569)
+                                )
+                            }
+                            Switch(
+                                checked = state.autoNetworkRecoveryEnabled,
+                                onCheckedChange = onToggleAutoNetwork
+                            )
+                        }
+                        Text(
+                            text = "Status: ${state.networkStatusNote}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF0F766E)
+                        )
+                        Text(
+                            text = if (state.sharedWifiSsids.isNotEmpty()) {
+                                "Saved shared Wi-Fi: ${state.sharedWifiSsids.joinToString(", ")}"
+                            } else {
+                                "No shared Wi-Fi saved yet — connect once to remember it automatically."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF475569)
+                        )
+                        OutlinedTextField(
+                            value = hotspotSsidDraft,
+                            onValueChange = { hotspotSsidDraft = it },
+                            label = { Text("Fallback Hotspot Name (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = hotspotPassDraft,
+                            onValueChange = { hotspotPassDraft = it },
+                            label = { Text("Hotspot Password (8+ chars, or blank for open)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedButton(
+                            onClick = { onSaveHotspotConfig(hotspotSsidDraft, hotspotPassDraft) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Save Hotspot Settings")
+                        }
+                    }
+                }
+
+                OutlinedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("Easy App Update (Root)", fontWeight = FontWeight.SemiBold)
                         Text(
                             "Pick a downloaded Simple Call APK to update in-place via root — no uninstall or reboot needed once builds share the same signing key.",
@@ -206,7 +273,7 @@ fun GatewayDashboardScreen(
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Upgrade System Power Module (v1.7.0)")
+                            Text("Upgrade System Power Module (v1.8.0)")
                         }
                     }
                 }

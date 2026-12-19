@@ -52,6 +52,9 @@ class GatewayAudioBridge(
     private val uplinkQueue = ArrayBlockingQueue<ByteArray>(12) // Max ~240ms jitter cap
     private val txFrameCount = AtomicLong(0)
     private val rxFrameCount = AtomicLong(0)
+    private val nonZeroTxFrames = AtomicLong(0)
+    private val consecutiveZeroFrames = AtomicLong(0)
+    private val silentWarningLogged = AtomicBoolean(false)
 
     fun inspectCapabilities(): AudioCapabilityReport {
         val hasCapture = ContextCompat.checkSelfPermission(
@@ -196,6 +199,11 @@ class GatewayAudioBridge(
 
         audioRecord = initializedRecord
         uplinkQueue.clear()
+        txFrameCount.set(0)
+        rxFrameCount.set(0)
+        nonZeroTxFrames.set(0)
+        consecutiveZeroFrames.set(0)
+        silentWarningLogged.set(false)
         running.set(true)
         initializedRecord.startRecording()
 
@@ -208,6 +216,26 @@ class GatewayAudioBridge(
                     val n = txFrameCount.incrementAndGet()
                     if (n == 1L) {
                         onDiagnostic("Capturing cellular call/ringback audio — streaming to Actor phone.")
+                    }
+                    var hasSignal = false
+                    var i = 0
+                    while (i + 1 < frame.size) {
+                        val sample = ((frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 0xFF)).toShort().toInt()
+                        if (sample > 8 || sample < -8) {
+                            hasSignal = true
+                            break
+                        }
+                        i += 2
+                    }
+                    if (hasSignal) {
+                        nonZeroTxFrames.incrementAndGet()
+                        consecutiveZeroFrames.set(0)
+                        silentWarningLogged.set(false)
+                    } else {
+                        val zeros = consecutiveZeroFrames.incrementAndGet()
+                        if (zeros == 25L && silentWarningLogged.compareAndSet(false, true)) {
+                            onDiagnostic("WARN: AudioRecord returned 25 consecutive silent frames — will restart when call becomes ACTIVE.")
+                        }
                     }
                     onCapturedPcmFrame(frame.copyOf())
                 }
@@ -243,6 +271,10 @@ class GatewayAudioBridge(
 
     fun isCapturing(): Boolean = running.get() && captureJob?.isActive == true
 
+    fun isCapturingNonZero(): Boolean = isCapturing() && nonZeroTxFrames.get() > 0L
+
+    fun hasSilentCaptureWarning(): Boolean = isCapturing() && consecutiveZeroFrames.get() >= 25L
+
     fun writeRemoteUplinkPcm(pcmFrame: ByteArray) {
         if (!running.get() || audioTrack == null) return
         val n = rxFrameCount.incrementAndGet()
@@ -260,6 +292,9 @@ class GatewayAudioBridge(
         running.set(false)
         txFrameCount.set(0)
         rxFrameCount.set(0)
+        nonZeroTxFrames.set(0)
+        consecutiveZeroFrames.set(0)
+        silentWarningLogged.set(false)
         uplinkQueue.clear()
         captureJob?.cancel()
         captureJob = null

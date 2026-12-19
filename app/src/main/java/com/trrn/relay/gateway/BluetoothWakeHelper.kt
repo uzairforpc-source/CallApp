@@ -17,10 +17,10 @@ import android.os.ParcelUuid
 import java.util.UUID
 
 /**
- * Optional Bluetooth Low Energy proximity addon.
- * Once paired, both phones advertise/scan a shared TRRN service UUID.
- * When the paired Actor phone comes into Bluetooth range, this tries to wake Wi-Fi
- * (via root `svc wifi enable` when available) so both phones reconnect on the same Wi-Fi/hotspot automatically.
+ * Bluetooth Low Energy proximity & signaling addon.
+ * - Advertises & scans the shared TRRN service UUID.
+ * - When Android opens its fallback Mobile Hotspot, attaches service data "HS:<hint>"
+ *   so the paired Actor iPhone knows immediately to connect over Hotspot.
  */
 class BluetoothWakeHelper(
     private val context: Context,
@@ -30,10 +30,19 @@ class BluetoothWakeHelper(
     private var advertiser: BluetoothLeAdvertiser? = null
     private var scanner: BluetoothLeScanner? = null
     private var lastTriggerMs = 0L
+    @Volatile private var hotspotBeaconActive = false
+    @Volatile private var hotspotHint = ""
+    @Volatile private var started = false
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
-            onLog("Bluetooth auto-wake advertising active.")
+            onLog(
+                if (hotspotBeaconActive) {
+                    "Bluetooth Hotspot signal active for Actor iPhone."
+                } else {
+                    "Bluetooth auto-wake advertising active."
+                }
+            )
         }
 
         override fun onStartFailure(errorCode: Int) {
@@ -54,34 +63,66 @@ class BluetoothWakeHelper(
 
     @SuppressLint("MissingPermission")
     fun start() {
+        started = true
         runCatching {
             val bm = context.getSystemService(BluetoothManager::class.java) ?: return
             val adapter = bm.adapter ?: return
             if (!adapter.isEnabled) return
 
             advertiser = adapter.bluetoothLeAdvertiser
-            val settings = AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_LOW)
-                .setConnectable(false)
-                .build()
-            val data = AdvertiseData.Builder()
-                .addServiceUuid(SERVICE_UUID)
-                .setIncludeDeviceName(false)
-                .build()
-            advertiser?.startAdvertising(settings, data, advertiseCallback)
+            restartAdvertising()
 
             scanner = adapter.bluetoothLeScanner
             val filter = ScanFilter.Builder().setServiceUuid(SERVICE_UUID).build()
             val scanSettings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
                 .build()
+            runCatching { scanner?.stopScan(scanCallback) }
             scanner?.startScan(listOf(filter), scanSettings, scanCallback)
         }
     }
 
     @SuppressLint("MissingPermission")
+    fun setHotspotBeaconActive(active: Boolean, hint: String = "") {
+        val changed = hotspotBeaconActive != active || hotspotHint != hint
+        hotspotBeaconActive = active
+        hotspotHint = hint.take(12)
+        if (started && changed) {
+            restartAdvertising()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun restartAdvertising() {
+        runCatching {
+            val adv = advertiser ?: return
+            runCatching { adv.stopAdvertising(advertiseCallback) }
+            val settings = AdvertiseSettings.Builder()
+                .setAdvertiseMode(
+                    if (hotspotBeaconActive) AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
+                    else AdvertiseSettings.ADVERTISE_MODE_LOW_POWER
+                )
+                .setTxPowerLevel(
+                    if (hotspotBeaconActive) AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+                    else AdvertiseSettings.ADVERTISE_TX_POWER_LOW
+                )
+                .setConnectable(false)
+                .build()
+            val builder = AdvertiseData.Builder()
+                .addServiceUuid(SERVICE_UUID)
+                .setIncludeDeviceName(false)
+            if (hotspotBeaconActive) {
+                val payload = "HS:$hotspotHint".toByteArray(Charsets.UTF_8).take(16).toByteArray()
+                builder.addServiceData(SERVICE_UUID, payload)
+            }
+            adv.startAdvertising(settings, builder.build(), advertiseCallback)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     fun stop() {
+        started = false
+        hotspotBeaconActive = false
         runCatching { advertiser?.stopAdvertising(advertiseCallback) }
         runCatching { scanner?.stopScan(scanCallback) }
         advertiser = null
@@ -89,10 +130,10 @@ class BluetoothWakeHelper(
     }
 
     private fun ensureWifiReadyForReconnect() {
+        if (hotspotBeaconActive) return
         runCatching {
             val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             if (wifi != null && !wifi.isWifiEnabled) {
-                // On rooted Magisk devices, re-enable Wi-Fi automatically without user tap
                 Runtime.getRuntime().exec(arrayOf("su", "-c", "svc wifi enable"))
             }
         }

@@ -94,6 +94,43 @@ class AppPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_VIRTUAL_HEADPHONE, enabled).apply()
     }
 
+    fun isAutoNetworkRecoveryEnabled(): Boolean =
+        prefs.getBoolean(KEY_AUTO_NETWORK_RECOVERY, true)
+
+    fun setAutoNetworkRecoveryEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_NETWORK_RECOVERY, enabled).apply()
+    }
+
+    fun getSharedWifiSsids(): List<String> {
+        val raw = prefs.getString(KEY_SHARED_WIFI_SSIDS, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+    }
+
+    fun getLastSharedWifiSsid(): String? = getSharedWifiSsids().firstOrNull()
+
+    fun rememberSharedWifiSsid(rawSsid: String) {
+        val clean = rawSsid.trim().removeSurrounding("\"").trim()
+        if (clean.isBlank() || clean.equals("<unknown ssid>", ignoreCase = true) || clean.equals("0x", ignoreCase = true)) {
+            return
+        }
+        val updated = (listOf(clean) + getSharedWifiSsids().filterNot { it.equals(clean, ignoreCase = true) }).take(12)
+        prefs.edit().putString(KEY_SHARED_WIFI_SSIDS, json.encodeToString(updated)).apply()
+    }
+
+    fun getHotspotSsid(): String =
+        prefs.getString(KEY_HOTSPOT_SSID, "SimpleCall-Hotspot").orEmpty().ifBlank { "SimpleCall-Hotspot" }
+
+    fun setHotspotSsid(ssid: String) {
+        prefs.edit().putString(KEY_HOTSPOT_SSID, ssid.trim().ifBlank { "SimpleCall-Hotspot" }).apply()
+    }
+
+    fun getHotspotPassword(): String =
+        prefs.getString(KEY_HOTSPOT_PASS, "").orEmpty()
+
+    fun setHotspotPassword(password: String) {
+        prefs.edit().putString(KEY_HOTSPOT_PASS, password.trim()).apply()
+    }
+
     fun isActorBound(): Boolean = !getSavedTerminalToken().isNullOrBlank()
 
     fun getSavedGatewayIp(): String? = prefs.getString(KEY_SAVED_GW_IP, null)
@@ -142,6 +179,10 @@ class AppPreferences(context: Context) {
         private const val KEY_GW_HAS_BOUND = "gateway_has_bound"
         private const val KEY_MUTE_ACTUAL_HARDWARE = "mute_actual_hardware_during_call"
         private const val KEY_VIRTUAL_HEADPHONE = "virtual_headphone_during_call"
+        private const val KEY_AUTO_NETWORK_RECOVERY = "auto_network_recovery"
+        private const val KEY_SHARED_WIFI_SSIDS = "shared_wifi_ssids"
+        private const val KEY_HOTSPOT_SSID = "fallback_hotspot_ssid"
+        private const val KEY_HOTSPOT_PASS = "fallback_hotspot_pass"
         private const val KEY_SAVED_GW_IP = "saved_gateway_ip"
         private const val KEY_SAVED_GW_PORT = "saved_gateway_port"
         private const val KEY_SAVED_TERMINAL_TOKEN = "saved_terminal_token"

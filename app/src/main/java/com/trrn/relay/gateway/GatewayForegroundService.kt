@@ -98,6 +98,12 @@ data class GatewayDashboardState(
     val virtualHeadphoneEnabled: Boolean = true,
     val virtualHeadphoneActive: Boolean = false,
     val audioRouteNote: String = "Normal phone audio",
+    val autoNetworkRecoveryEnabled: Boolean = true,
+    val lastSharedWifiSsid: String? = null,
+    val sharedWifiSsids: List<String> = emptyList(),
+    val hotspotSsid: String = "",
+    val hotspotPassword: String = "",
+    val networkStatusNote: String = "Auto Wi-Fi/Hotspot ready",
     val diagnosticsLog: List<String> = emptyList()
 )
 
@@ -120,6 +126,8 @@ class GatewayForegroundService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var bluetoothWakeHelper: BluetoothWakeHelper? = null
+    private var smartNetworkManager: SmartNetworkManager? = null
+    private var disconnectCleanupJob: Job? = null
     private var smsObserver: ContentObserver? = null
     private var callLogObserver: ContentObserver? = null
     private var smsSyncJob: Job? = null
@@ -239,6 +247,32 @@ class GatewayForegroundService : Service() {
         }
     }
 
+    fun setAutoNetworkRecoveryEnabled(enabled: Boolean) {
+        prefs.setAutoNetworkRecoveryEnabled(enabled)
+        _state.value = _state.value.copy(
+            autoNetworkRecoveryEnabled = enabled,
+            networkStatusNote = if (enabled) "Auto Wi-Fi/Hotspot active" else "Auto Wi-Fi/Hotspot paused"
+        )
+        if (!enabled) {
+            bluetoothWakeHelper?.setHotspotBeaconActive(false, "")
+        }
+    }
+
+    fun saveHotspotConfig(ssid: String, password: String) {
+        val cleanSsid = ssid.trim()
+        val cleanPass = password.trim()
+        if (cleanSsid.isNotEmpty()) {
+            prefs.setHotspotSsid(cleanSsid)
+        }
+        prefs.setHotspotPassword(cleanPass)
+        _state.value = _state.value.copy(
+            hotspotSsid = prefs.getHotspotSsid(),
+            hotspotPassword = prefs.getHotspotPassword(),
+            statusNote = "Saved fallback Hotspot settings (${prefs.getHotspotSsid()})."
+        )
+        appendLog("Updated fallback Hotspot config: ${prefs.getHotspotSsid()}")
+    }
+
     fun hangupActiveCall() {
         lastCallEndedAtMs = System.currentTimeMillis()
         TelecomStateRegistry.hangupActiveCall(this)
@@ -258,7 +292,9 @@ class GatewayForegroundService : Service() {
     }
 
     fun resetPairingAndPasscode() {
+        smartNetworkManager?.stop()
         bluetoothWakeHelper?.stop()
+        disconnectCleanupJob?.cancel()
         authenticatedClients.keys.forEach { runCatching { it.close() } }
         authenticatedClients.clear()
         restoreNormalAudioMode()
@@ -328,7 +364,12 @@ class GatewayForegroundService : Service() {
             muteActualHardware = prefs.isMuteActualHardwareDuringCall(),
             virtualHeadphoneEnabled = prefs.isVirtualHeadphoneEnabled(),
             virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
-            audioRouteNote = virtualAudioRouter.lastRouteNote
+            audioRouteNote = virtualAudioRouter.lastRouteNote,
+            autoNetworkRecoveryEnabled = prefs.isAutoNetworkRecoveryEnabled(),
+            lastSharedWifiSsid = prefs.getLastSharedWifiSsid(),
+            sharedWifiSsids = prefs.getSharedWifiSsids(),
+            hotspotSsid = prefs.getHotspotSsid(),
+            hotspotPassword = prefs.getHotspotPassword()
         )
 
         appendLog("Actual Phone host started on $localIp")
@@ -341,8 +382,31 @@ class GatewayForegroundService : Service() {
         if (bound) {
             startBluetoothWake()
         }
+        startSmartNetworkManager()
         observeTelecomAndSms()
         startSimSignalPolling()
+    }
+
+    private fun startSmartNetworkManager() {
+        if (smartNetworkManager == null) {
+            smartNetworkManager = SmartNetworkManager(
+                context = this,
+                prefs = prefs,
+                isActorConnected = { authenticatedClients.isNotEmpty() },
+                onHotspotSignalChanged = { active, hint ->
+                    bluetoothWakeHelper?.setHotspotBeaconActive(active, hint)
+                },
+                onStatusChanged = { note ->
+                    _state.value = _state.value.copy(
+                        networkStatusNote = note,
+                        lastSharedWifiSsid = prefs.getLastSharedWifiSsid(),
+                        sharedWifiSsids = prefs.getSharedWifiSsids()
+                    )
+                },
+                onLog = { appendLog(it) }
+            )
+        }
+        smartNetworkManager?.start(serviceScope)
     }
 
     private fun startBluetoothWake() {
@@ -668,11 +732,14 @@ class GatewayForegroundService : Service() {
 
                 if (callState == CallState.DIALING) {
                     engageSilentRelayAudioMode()
-                    // Stream live carrier ringback tone to Actor iPhone right away while dialing
+                    // Stream live carrier ringback tone to Actor iPhone once Telecom enters DIALING
                     ensureRelayAudioStarted()
                 } else if (callState == CallState.ACTIVE) {
                     engageSilentRelayAudioMode()
-                    ensureRelayAudioStarted()
+                    // Force restart if AudioRecord returned only silence during pre-call/dialing
+                    ensureRelayAudioStarted(
+                        forceRestart = audioBridge.hasSilentCaptureWarning() || !audioBridge.isCapturing()
+                    )
                 } else if (callState == CallState.ENDED || callState == CallState.FAILED || callState == CallState.IDLE) {
                     if (callState == CallState.ENDED || callState == CallState.FAILED) {
                         lastCallEndedAtMs = System.currentTimeMillis()
@@ -895,12 +962,12 @@ class GatewayForegroundService : Service() {
         }
 
         runCatching {
-            // Silence hardware earpiece, disable Android mic, engage virtual 3.5mm headphone,
-            // and start audio bridge BEFORE Telecom initiates the call so pre-call carrier
-            // voice replies / ads / ringback never play on the Actual phone.
+            // Silence Actual phone hardware earpiece/mic and engage virtual headphone BEFORE dialing
+            // so pre-call carrier voice replies / ads / ringback stay muted on Actual phone.
+            // Start AudioRecord inside observeTelecomAndSms once Telecom actually enters DIALING
+            // (starting VOICE_CALL capture before a call exists produces silent zero frames).
             engageSilentRelayAudioMode(silenceIncomingRing = false)
             TelecomStateRegistry.prepareOutgoingCall(cleaned, requestId)
-            ensureRelayAudioStarted()
             telecom.placeCall(Uri.fromParts("tel", cleaned, null), extras)
             appendLog("Calling $cleaned silently in background via SIM ${simSlot + 1}")
         }.onFailure { err ->
@@ -1088,10 +1155,12 @@ class GatewayForegroundService : Service() {
         TelecomStateRegistry.isActorConnected = false
         ussdTimeoutJob?.cancel()
         discoveryBeaconJob?.cancel()
+        disconnectCleanupJob?.cancel()
         simPollJob?.cancel()
         smsSyncJob?.cancel()
         callLogSyncJob?.cancel()
         cancelIncomingAckAndFallbackRing()
+        smartNetworkManager?.stop()
         bluetoothWakeHelper?.stop()
         runCatching { smsObserver?.let { contentResolver.unregisterContentObserver(it) } }
         runCatching { callLogObserver?.let { contentResolver.unregisterContentObserver(it) } }
@@ -1131,9 +1200,16 @@ class GatewayForegroundService : Service() {
                     val validPin = env.pin != null && env.pin == _state.value.pairingPin
                     if (validToken || validPin) {
                         val clientId = env.deviceId ?: "Actor Phone"
+                        disconnectCleanupJob?.cancel()
+                        disconnectCleanupJob = null
                         authenticatedClients[conn] = clientId
                         TelecomStateRegistry.isActorConnected = true
                         prefs.setGatewayBound(true)
+                        bluetoothWakeHelper?.setHotspotBeaconActive(false, "")
+                        val connectedSsid = smartNetworkManager?.readCurrentWifiSsid()
+                        if (!connectedSsid.isNullOrBlank()) {
+                            prefs.rememberSharedWifiSsid(connectedSsid)
+                        }
                         // Pre-seed UDP target from authenticated WebSocket peer IP so Android immediately
                         // streams downlink/ringback audio without waiting for Actor's first mic packet
                         runCatching {
@@ -1144,7 +1220,9 @@ class GatewayForegroundService : Service() {
                         _state.value = _state.value.copy(
                             isBoundToActor = true,
                             connectedTerminals = authenticatedClients.size,
-                            localIp = resolveLocalIpv4Address()
+                            localIp = resolveLocalIpv4Address(),
+                            lastSharedWifiSsid = prefs.getLastSharedWifiSsid(),
+                            sharedWifiSsids = prefs.getSharedWifiSsids()
                         )
                         appendLog("Actor phone connected")
                         conn.send(
@@ -1351,8 +1429,22 @@ class GatewayForegroundService : Service() {
             val anyLeft = authenticatedClients.isNotEmpty()
             TelecomStateRegistry.isActorConnected = anyLeft
             if (!anyLeft) {
-                audioBridge.stopBridge()
-                restoreNormalAudioMode()
+                val liveCall = TelecomStateRegistry.callState.value
+                val inLiveCall = liveCall == CallState.DIALING || liveCall == CallState.RINGING || liveCall == CallState.ACTIVE
+                disconnectCleanupJob?.cancel()
+                if (inLiveCall) {
+                    // Brief grace period so a fast Wi-Fi reconnect doesn't kill live call audio
+                    disconnectCleanupJob = serviceScope.launch {
+                        delay(1800L)
+                        if (authenticatedClients.isEmpty()) {
+                            audioBridge.stopBridge()
+                            restoreNormalAudioMode()
+                        }
+                    }
+                } else {
+                    audioBridge.stopBridge()
+                    restoreNormalAudioMode()
+                }
             }
             _state.value = _state.value.copy(connectedTerminals = authenticatedClients.size)
         }

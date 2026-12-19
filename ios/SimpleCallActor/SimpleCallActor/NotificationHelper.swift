@@ -293,6 +293,18 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().add(req)
     }
 
+    func notifyHotspotSignal(ssid: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "Actual Phone Hotspot Ready"
+        content.subtitle = ssid
+        content.body = "Saved Wi-Fi unavailable. Join \"\(ssid)\" in iPhone Wi-Fi Settings (enable Auto-Join once) to reconnect."
+        content.sound = .default
+        content.interruptionLevel = .timeSensitive
+
+        let req = UNNotificationRequest(identifier: "hotspot-signal-active", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+
     // Show banners even when app is open
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,

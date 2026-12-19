@@ -13,7 +13,10 @@ final class BluetoothWakeHelper: NSObject, CBCentralManagerDelegate, CBPeriphera
     private var lastTrigger = Date.distantPast
 
     var onPeerSpotted: (() -> Void)?
+    var onHotspotSignalDetected: ((String) -> Void)?
     var onStatusChanged: ((String) -> Void)?
+
+    private var lastHotspotTrigger = Date.distantPast
 
     func start() {
         isActive = true
@@ -38,7 +41,7 @@ final class BluetoothWakeHelper: NSObject, CBCentralManagerDelegate, CBPeriphera
 
     private func beginScanningIfReady() {
         guard isActive, let central = centralManager, central.state == .poweredOn else { return }
-        central.scanForPeripherals(withServices: [Self.serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        central.scanForPeripherals(withServices: [Self.serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
         onStatusChanged?("Bluetooth Auto-Wake active — watching for Actual phone.")
     }
 
@@ -74,6 +77,20 @@ final class BluetoothWakeHelper: NSObject, CBCentralManagerDelegate, CBPeriphera
         rssi RSSI: NSNumber
     ) {
         let now = Date()
+        if let serviceDataMap = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data],
+           let raw = serviceDataMap[Self.serviceUUID],
+           let text = String(data: raw, encoding: .utf8),
+           text.hasPrefix("HS:") {
+            let hint = String(text.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if now.timeIntervalSince(lastHotspotTrigger) >= 20 {
+                lastHotspotTrigger = now
+                let label = hint.isEmpty ? "Actual Phone Hotspot" : hint
+                onStatusChanged?("Actual phone opened Hotspot (\(label)) — join it to reconnect.")
+                onHotspotSignalDetected?(label)
+            }
+            return
+        }
+
         guard now.timeIntervalSince(lastTrigger) >= 12 else { return }
         lastTrigger = now
         onStatusChanged?("Actual phone nearby via Bluetooth — reconnecting over Wi-Fi/Hotspot...")

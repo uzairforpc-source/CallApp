@@ -161,6 +161,8 @@ class MainActivity : ComponentActivity() {
                             onDismissUssd = { gatewayService?.dismissActiveUssd() },
                             onToggleMuteHardware = { gatewayService?.setMuteActualHardware(it) },
                             onToggleVirtualHeadphone = { gatewayService?.setVirtualHeadphoneEnabled(it) },
+                            onToggleAutoNetwork = { gatewayService?.setAutoNetworkRecoveryEnabled(it) },
+                            onSaveHotspotConfig = { ssid, pass -> gatewayService?.saveHotspotConfig(ssid, pass) },
                             onInstallApkUpdate = {
                                 apkPickerLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
                             },
