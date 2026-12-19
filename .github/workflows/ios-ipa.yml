@@ -26,7 +26,7 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
-          xcodebuild clean build \
+          if ! xcodebuild clean build \
             -project SimpleCallActor.xcodeproj \
             -scheme SimpleCallActor \
             -configuration Release \
@@ -36,7 +36,11 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            SWIFT_STRICT_CONCURRENCY=minimal
+            SWIFT_STRICT_CONCURRENCY=minimal 2>&1 | tee /tmp/xcodebuild.log; then
+            echo "=== XCODEBUILD ERROR SUMMARY ==="
+            grep -E "error:|BUILD FAILED" /tmp/xcodebuild.log | tail -n 60 || tail -n 80 /tmp/xcodebuild.log
+            exit 65
+          fi
 
       - name: Package IPA for SideStore
         working-directory: ios/SimpleCallActor

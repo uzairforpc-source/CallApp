@@ -122,6 +122,7 @@ class VirtualAudioRouter(
                 delay(350L)
                 if (!engaged.get() || !muteHardware) break
                 val am = audioManager ?: break
+                var volumeJumped = false
                 runCatching {
                     @Suppress("DEPRECATION")
                     if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
@@ -129,17 +130,20 @@ class VirtualAudioRouter(
                     if (am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) > 0) {
                         am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
                         am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
+                        volumeJumped = true
                     }
                     if (silenceIncomingRing && am.getStreamVolume(AudioManager.STREAM_RING) > 0) {
                         am.setStreamVolume(AudioManager.STREAM_RING, 0, 0)
                         am.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_MUTE, 0)
+                        volumeJumped = true
                     }
                     if (enableVirtualHeadphone && (virtualPlugActive.get() || headsetBroadcastSent.get())) {
                         TelecomStateRegistry.setWiredHeadsetRoute()
                     }
                 }
                 ticks++
-                if (ticks % 3 == 0) {
+                // Only hit root shell when volume actually bounced up or every ~4.2s
+                if (volumeJumped || ticks % 12 == 0) {
                     applyRootSilenceSync(silenceIncomingRing)
                 }
             }
@@ -199,8 +203,8 @@ class VirtualAudioRouter(
                         append("settings put system $key $value 2>/dev/null; ")
                     }
                 }
-                if (cmd.isNotBlank()) {
-                    ProcessBuilder("su", "-c", cmd).start().waitFor()
+                if (cmd.isNotBlank() && RootShell.hasRoot()) {
+                    RootShell.exec(cmd)
                 }
             }
         }
@@ -220,11 +224,8 @@ class VirtualAudioRouter(
         }
         if (headsetBroadcastSent.compareAndSet(true, false)) {
             scope.launch(Dispatchers.IO) {
-                runCatching {
-                    ProcessBuilder(
-                        "su", "-c",
-                        "am broadcast -a android.intent.action.HEADSET_PLUG --ei state 0 --ei microphone 0 --es name SimpleCall 2>/dev/null"
-                    ).start().waitFor()
+                if (RootShell.hasRoot()) {
+                    RootShell.exec("am broadcast -a android.intent.action.HEADSET_PLUG --ei state 0 --ei microphone 0 --es name SimpleCall 2>/dev/null")
                 }
             }
         }
@@ -238,40 +239,43 @@ class VirtualAudioRouter(
         scope.launch(Dispatchers.IO) {
             if (!rootShellBusy.compareAndSet(false, true)) return@launch
             try {
-                runCatching {
-                    val snapshot = mutableMapOf<String, String>()
-                    val keys = listOf(
-                        "volume_voice_earpiece",
-                        "volume_voice_speaker",
-                        "volume_voice_headset",
-                        "volume_ring_speaker"
-                    )
-                    for (key in keys) {
-                        val proc = ProcessBuilder("su", "-c", "settings get system $key").start()
-                        val v = proc.inputStream.bufferedReader().readText().trim()
-                        proc.waitFor()
-                        if (v.isNotEmpty() && v != "null" && v.all { it.isDigit() }) {
-                            snapshot[key] = v
+                if (RootShell.hasRoot()) {
+                    runCatching {
+                        val keys = listOf(
+                            "volume_voice_earpiece",
+                            "volume_voice_speaker",
+                            "volume_voice_headset",
+                            "volume_ring_speaker"
+                        )
+                        val batchCmd = keys.joinToString("; ") { k -> "echo \"$k=\$(settings get system $k 2>/dev/null)\"" }
+                        val res = RootShell.exec(batchCmd)
+                        val snapshot = mutableMapOf<String, String>()
+                        res.output.lines().forEach { line ->
+                            val idx = line.indexOf('=')
+                            if (idx > 0) {
+                                val k = line.substring(0, idx).trim()
+                                val v = line.substring(idx + 1).trim()
+                                if (k in keys && v.isNotEmpty() && v != "null" && v.all { it.isDigit() }) {
+                                    snapshot[k] = v
+                                }
+                            }
                         }
-                    }
-                    if (engaged.get()) {
-                        savedSystemSettings = snapshot
+                        if (engaged.get()) {
+                            savedSystemSettings = snapshot
+                        }
                     }
                 }
                 if (engaged.get()) {
                     applyRootSilenceSync(silenceIncomingRing)
                     if (enableVirtualHeadphone) {
-                        // Also send protected HEADSET_PLUG broadcast via root so SystemUI/Telecom
+                        // Also send protected HEADSET_PLUG broadcast via persistent root shell so SystemUI/Telecom
                         // may show the headphone icon and route off the earpiece on supporting ROMs.
-                        val bProc = runCatching {
-                            ProcessBuilder(
-                                "su", "-c",
-                                "am broadcast -a android.intent.action.HEADSET_PLUG --ei state 1 --ei microphone 0 --es name SimpleCall"
-                            ).redirectErrorStream(true).start()
-                        }.getOrNull()
-                        val bOut = runCatching { bProc?.inputStream?.bufferedReader()?.readText().orEmpty() }.getOrDefault("")
-                        val bCode = runCatching { bProc?.waitFor() ?: -1 }.getOrDefault(-1)
-                        if (bCode == 0 && bOut.contains("Broadcast completed")) {
+                        val bRes = if (RootShell.hasRoot()) {
+                            RootShell.exec("am broadcast -a android.intent.action.HEADSET_PLUG --ei state 1 --ei microphone 0 --es name SimpleCall")
+                        } else {
+                            RootCommandResult(-1, "")
+                        }
+                        if (bRes.ok && bRes.output.contains("Broadcast completed")) {
                             headsetBroadcastSent.set(true)
                             TelecomStateRegistry.setWiredHeadsetRoute()
                         }
@@ -323,7 +327,9 @@ class VirtualAudioRouter(
                     append("settings put system volume_ring_speaker 0 2>/dev/null")
                 }
             }
-            ProcessBuilder("su", "-c", cmd).start().waitFor()
+            if (RootShell.hasRoot()) {
+                RootShell.exec(cmd)
+            }
         }
     }
 

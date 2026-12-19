@@ -359,7 +359,7 @@ final class ActorClient: ObservableObject {
     }
 
     func rememberKnownAddresses(_ incoming: [String]) {
-        var combined = incoming + knownHostAddresses
+        let combined = incoming + knownHostAddresses
         var seen = Set<String>()
         var cleaned: [String] = []
         for raw in combined {
@@ -820,15 +820,15 @@ final class ActorClient: ObservableObject {
             return parts.count == 4 ? "\(parts[0]).\(parts[1]).\(parts[2])." : nil
         }
         // Sort priority: fast-check saved/same-subnet IPs first, never block behind stale unreachable IPs
-        let priorityCandidates = unique.sorted { a, b in
-            func rank(_ ip: String) -> Int {
-                if ip == defaults.string(forKey: Keys.boundHostIp) { return 0 }
-                if let lp = localPrefix, ip.hasPrefix(lp) { return 1 }
-                if knownHostAddresses.contains(ip) { return 2 }
-                return 3
-            }
-            return rank(a) < rank(b)
+        let savedBoundIp = defaults.string(forKey: Keys.boundHostIp)
+        let knownSet = Set(knownHostAddresses)
+        let rank: (String) -> Int = { ip in
+            if ip == savedBoundIp { return 0 }
+            if let lp = localPrefix, ip.hasPrefix(lp) { return 1 }
+            if knownSet.contains(ip) { return 2 }
+            return 3
         }
+        let priorityCandidates = unique.sorted { rank($0) < rank($1) }
 
         await withTaskGroup(of: String?.self) { group in
             var index = 0
@@ -1914,7 +1914,8 @@ final class ActorClient: ObservableObject {
                     let name = String(cString: interface.ifa_name)
                     if name == "en0" || name == "bridge100" || name.hasPrefix("utun") {
                         var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                        getnameinfo(interface.ifa_addr, socklen_t(interface.ifa_addr.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST)
+                        let hostnameLen = socklen_t(hostname.count)
+                        getnameinfo(interface.ifa_addr, socklen_t(interface.ifa_addr.pointee.sa_len), &hostname, hostnameLen, nil, 0, NI_NUMERICHOST)
                         address = String(cString: hostname)
                         if name == "en0" { break }
                     }
@@ -1995,13 +1996,18 @@ final class UdpBeaconListener {
 
     private func drainPackets() {
         guard sockFd >= 0 else { return }
-        var buffer = [UInt8](repeating: 0, count: 256)
+        let bufSize = 256
+        var buffer = [UInt8](repeating: 0, count: bufSize)
         while true {
             var senderAddr = sockaddr_in()
             var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let count = withUnsafeMutablePointer(to: &senderAddr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                    Darwin.recvfrom(sockFd, &buffer, buffer.count, 0, sockPtr, &senderLen)
+            let count: Int = buffer.withUnsafeMutableBytes { rawBuf in
+                guard let baseAddress = rawBuf.baseAddress else { return -1 }
+                let cap = rawBuf.count
+                return withUnsafeMutablePointer(to: &senderAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                        Darwin.recvfrom(sockFd, baseAddress, cap, 0, sockPtr, &senderLen)
+                    }
                 }
             }
             if count <= 0 { break }
@@ -2009,9 +2015,15 @@ final class UdpBeaconListener {
             guard let text = String(data: data, encoding: .utf8),
                   text.hasPrefix("TRRN|") else { continue }
             // Prefer the actual UDP packet sender IP (guaranteed reachable on this Wi-Fi/Hotspot!)
-            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let ipBufLen = socklen_t(INET_ADDRSTRLEN)
+            var ipBuf = [CChar](repeating: 0, count: Int(ipBufLen))
             var sinAddr = senderAddr.sin_addr
-            let senderIp = inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) } ?? ""
+            let senderIp: String
+            if Darwin.inet_ntop(AF_INET, &sinAddr, &ipBuf, ipBufLen) != nil {
+                senderIp = String(cString: ipBuf)
+            } else {
+                senderIp = ""
+            }
             if !senderIp.isEmpty && senderIp != "0.0.0.0" && senderIp != "127.0.0.1" {
                 onHostDiscovered(senderIp)
                 continue
@@ -2078,8 +2090,8 @@ final class IosUdpAudioBridge {
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
         if bindLocalPort, let nwPort = NWEndpoint.Port(rawValue: port) {
-            // Bind to 47801 so Android's pre-seeded (iphoneIp, 47801) delivers audio immediately
-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.any), port: nwPort)
+            // Bind to 47804 so Android's pre-seeded UDP audio delivers immediately
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host.ipv4(IPv4Address.any), port: nwPort)
         }
         return NWConnection(
             host: NWEndpoint.Host(hostIp),

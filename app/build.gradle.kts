@@ -14,14 +14,46 @@ android {
         applicationId = "com.trrn.relay"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
-        versionName = "1.8.1"
+        versionCode = 15
+        versionName = "1.8.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val sharedKeystorePath = System.getenv("TRRN_KEYSTORE_PATH")
+        ?.takeIf { it.isNotBlank() }
+        ?: "signing/trrn-debug.p12"
+    val sharedKeystoreFile = file(sharedKeystorePath)
+    val sharedStorePassword = System.getenv("TRRN_KEYSTORE_PASSWORD")
+        ?.takeIf { it.isNotBlank() }
+        ?: "android"
+    val sharedKeyAlias = System.getenv("TRRN_KEY_ALIAS")
+        ?.takeIf { it.isNotBlank() }
+        ?: "androiddebugkey"
+    val sharedKeyPassword = System.getenv("TRRN_KEY_PASSWORD")
+        ?.takeIf { it.isNotBlank() }
+        ?: "android"
+
     signingConfigs {
         getByName("debug") {
+            if (sharedKeystoreFile.exists()) {
+                storeFile = sharedKeystoreFile
+                storeType = "PKCS12"
+                storePassword = sharedStorePassword
+                keyAlias = sharedKeyAlias
+                keyPassword = sharedKeyPassword
+            }
+            enableV1Signing = true
+            enableV2Signing = true
+        }
+        create("shared") {
+            if (sharedKeystoreFile.exists()) {
+                storeFile = sharedKeystoreFile
+                storeType = "PKCS12"
+                storePassword = sharedStorePassword
+                keyAlias = sharedKeyAlias
+                keyPassword = sharedKeyPassword
+            }
             enableV1Signing = true
             enableV2Signing = true
         }
@@ -30,6 +62,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("shared")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

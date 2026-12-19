@@ -36,7 +36,7 @@ object SmsEventBus {
 class SmsReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
-        val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
+        val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)?.filterNotNull().orEmpty()
         if (messages.isEmpty()) return
 
         val sender = messages.firstOrNull()?.originatingAddress ?: "Unknown"

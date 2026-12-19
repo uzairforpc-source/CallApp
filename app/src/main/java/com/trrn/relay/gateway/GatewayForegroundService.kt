@@ -176,21 +176,7 @@ class GatewayForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = buildNotification("Ready for Actor calls")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        startForegroundSafe(notification)
 
         if (!_state.value.running) {
             startGateway()
@@ -200,9 +186,41 @@ class GatewayForegroundService : Service() {
         return START_STICKY
     }
 
-    fun refreshChecklist() {
+    private fun startForegroundSafe(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.RECORD_AUDIO
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            val primaryType = if (hasMic) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            }
+            val started = runCatching {
+                startForeground(NOTIFICATION_ID, notification, primaryType)
+            }.isSuccess
+            if (!started) {
+                runCatching {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                }.onFailure {
+                    runCatching { startForeground(NOTIFICATION_ID, notification) }
+                }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+            }.onFailure {
+                runCatching { startForeground(NOTIFICATION_ID, notification) }
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    fun refreshChecklist(forceRootRecheck: Boolean = false) {
         serviceScope.launch {
-            val checks = ActualChecklistHelper.runChecks(this@GatewayForegroundService)
+            val checks = ActualChecklistHelper.runChecks(this@GatewayForegroundService, forceRootRecheck = forceRootRecheck)
             val halReport = audioBridge.inspectCapabilities()
             val slots = SimStatusHelper.readSimSlots(this@GatewayForegroundService)
             val primary = slots.firstOrNull { it.ready } ?: slots.firstOrNull()
@@ -217,6 +235,9 @@ class GatewayForegroundService : Service() {
                 audioHalStatus = halReport.halStatus.name,
                 audioDiagnostic = halReport.diagnosticMessage
             )
+            if (_state.value.isBoundToActor && checks.firstOrNull { it.id == "bluetooth" }?.ok == true) {
+                startBluetoothWake()
+            }
             broadcastHostStatus()
         }
     }
@@ -333,7 +354,6 @@ class GatewayForegroundService : Service() {
         val slots = SimStatusHelper.readSimSlots(this)
         val primary = slots.firstOrNull { it.ready } ?: slots.firstOrNull()
         val halReport = audioBridge.inspectCapabilities()
-        val checks = ActualChecklistHelper.runChecks(this)
 
         udpCipher = UdpAudioCipher(token)
 
@@ -357,12 +377,12 @@ class GatewayForegroundService : Service() {
             simReady = slots.any { it.ready },
             simCarrier = primary?.carrier ?: "No SIM",
             simSlots = slots,
-            rootGranted = checks.firstOrNull { it.id == "root" }?.ok == true,
+            rootGranted = false,
             captureAudioOutput = halReport.hasCaptureAudioOutput,
             modifyAudioRouting = halReport.hasModifyAudioRouting,
             audioHalStatus = halReport.halStatus.name,
             audioDiagnostic = halReport.diagnosticMessage,
-            checklist = checks,
+            checklist = emptyList(),
             muteActualHardware = prefs.isMuteActualHardwareDuringCall(),
             virtualHeadphoneEnabled = prefs.isVirtualHeadphoneEnabled(),
             virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
@@ -387,6 +407,8 @@ class GatewayForegroundService : Service() {
         startSmartNetworkManager()
         observeTelecomAndSms()
         startSimSignalPolling()
+        // Run root & permission checks asynchronously so onStartCommand never blocks the main thread
+        refreshChecklist()
     }
 
     private fun startSmartNetworkManager() {
@@ -462,6 +484,7 @@ class GatewayForegroundService : Service() {
         connectivityManager = cm
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                smartNetworkManager?.onNetworkChanged()
                 serviceScope.launch {
                     delay(600)
                     val newIp = resolveLocalIpv4Address()
@@ -1023,6 +1046,11 @@ class GatewayForegroundService : Service() {
         _state.value = _state.value.copy(activeSimSlot = simSlot)
 
         val telecom = getSystemService(TelecomManager::class.java)
+        if (telecom == null) {
+            appendLog("Could not start call: phone service unavailable.")
+            TelecomStateRegistry.forceState(CallState.FAILED, cleaned)
+            return
+        }
         val extras = Bundle().apply {
             putBoolean(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, false)
             SimStatusHelper.resolvePhoneAccountForSlot(this@GatewayForegroundService, simSlot)?.let { handle ->
@@ -1120,10 +1148,16 @@ class GatewayForegroundService : Service() {
         return resolveAllLocalIpv4Addresses().firstOrNull() ?: "127.0.0.1"
     }
 
+    private fun safeSend(conn: WebSocket, payload: String) {
+        if (conn.isOpen) {
+            runCatching { conn.send(payload) }
+        }
+    }
+
     private fun broadcastSignaling(envelope: SignalingEnvelope) {
         val payload = TrrnJson.encode(envelope)
         authenticatedClients.keys.forEach { ws ->
-            if (ws.isOpen) ws.send(payload)
+            safeSend(ws, payload)
         }
     }
 
@@ -1179,7 +1213,7 @@ class GatewayForegroundService : Service() {
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .build()
-            nm.notify(FALLBACK_NOTIFICATION_ID, notif)
+            nm?.notify(FALLBACK_NOTIFICATION_ID, notif)
         }
         runCatching {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
@@ -1199,12 +1233,12 @@ class GatewayForegroundService : Service() {
         runCatching { fallbackRingtone?.stop() }
         fallbackRingtone = null
         runCatching {
-            getSystemService(NotificationManager::class.java).cancel(FALLBACK_NOTIFICATION_ID)
+            getSystemService(NotificationManager::class.java)?.cancel(FALLBACK_NOTIFICATION_ID)
         }
     }
 
     private fun createNotificationChannel() {
-        val nm = getSystemService(NotificationManager::class.java)
+        val nm = getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             CHANNEL_ID,
             getString(R.string.gateway_channel_name),
@@ -1261,7 +1295,8 @@ class GatewayForegroundService : Service() {
 
     inner class TrrnWebSocketServer(address: InetSocketAddress) : WebSocketServer(address) {
         override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
-            conn.send(
+            safeSend(
+                conn,
                 TrrnJson.encode(
                     SignalingEnvelope(
                         type = "HELLO",
@@ -1309,7 +1344,8 @@ class GatewayForegroundService : Service() {
                             sharedWifiSsids = prefs.getSharedWifiSsids()
                         )
                         appendLog("Actor phone connected")
-                        conn.send(
+                        safeSend(
+                            conn,
                             TrrnJson.encode(
                                 SignalingEnvelope(
                                     type = "AUTH_OK",
@@ -1319,10 +1355,11 @@ class GatewayForegroundService : Service() {
                                 )
                             )
                         )
-                        conn.send(TrrnJson.encode(buildHostStatusEnvelope()))
+                        safeSend(conn, TrrnJson.encode(buildHostStatusEnvelope()))
                         val liveState = TelecomStateRegistry.callState.value
                         if (liveState == CallState.DIALING || liveState == CallState.RINGING || liveState == CallState.ACTIVE) {
-                            conn.send(
+                            safeSend(
+                                conn,
                                 TrrnJson.encode(
                                     SignalingEnvelope(
                                         type = "CALL_STATE",
@@ -1345,15 +1382,14 @@ class GatewayForegroundService : Service() {
                             val contacts = ContactsSmsHelper.readContacts(this@GatewayForegroundService)
                             val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
                             val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
-                            if (conn.isOpen) {
-                                conn.send(TrrnJson.encode(SignalingEnvelope(type = "CONTACTS_DATA", contacts = contacts)))
-                                conn.send(TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
-                                conn.send(TrrnJson.encode(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs)))
-                            }
+                            safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "CONTACTS_DATA", contacts = contacts)))
+                            safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
+                            safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs)))
                         }
                     } else {
                         appendLog("Wrong passcode entered on Actor phone")
-                        conn.send(
+                        safeSend(
+                            conn,
                             TrrnJson.encode(
                                 SignalingEnvelope(
                                     type = "AUTH_ERROR",
@@ -1366,7 +1402,7 @@ class GatewayForegroundService : Service() {
                 }
                 "DIAL" -> {
                     if (!authenticatedClients.containsKey(conn)) {
-                        conn.send(TrrnJson.encode(SignalingEnvelope(type = "ERROR", code = "UNAUTHORIZED", message = "Phones are not paired yet.")))
+                        safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "ERROR", code = "UNAUTHORIZED", message = "Phones are not paired yet.")))
                         return
                     }
                     placeCellularCall(env.number.orEmpty(), env.simSlot ?: 0, env.requestId)
@@ -1438,27 +1474,21 @@ class GatewayForegroundService : Service() {
                     if (!authenticatedClients.containsKey(conn)) return
                     serviceScope.launch {
                         val contacts = ContactsSmsHelper.readContacts(this@GatewayForegroundService)
-                        if (conn.isOpen) {
-                            conn.send(TrrnJson.encode(SignalingEnvelope(type = "CONTACTS_DATA", contacts = contacts)))
-                        }
+                        safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "CONTACTS_DATA", contacts = contacts)))
                     }
                 }
                 "SYNC_SMS" -> {
                     if (!authenticatedClients.containsKey(conn)) return
                     serviceScope.launch {
                         val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
-                        if (conn.isOpen) {
-                            conn.send(TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
-                        }
+                        safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
                     }
                 }
                 "SYNC_CALL_LOG" -> {
                     if (!authenticatedClients.containsKey(conn)) return
                     serviceScope.launch {
                         val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
-                        if (conn.isOpen) {
-                            conn.send(TrrnJson.encode(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs)))
-                        }
+                        safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs)))
                     }
                 }
                 "SEND_SMS" -> {
@@ -1494,7 +1524,8 @@ class GatewayForegroundService : Service() {
                     }
                 }
                 "HEARTBEAT" -> {
-                    conn.send(
+                    safeSend(
+                        conn,
                         TrrnJson.encode(
                             SignalingEnvelope(
                                 type = "HEARTBEAT",

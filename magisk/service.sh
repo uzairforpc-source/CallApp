@@ -34,7 +34,10 @@ for PERM in \
   android.permission.POST_NOTIFICATIONS \
   android.permission.BLUETOOTH_SCAN \
   android.permission.BLUETOOTH_CONNECT \
-  android.permission.BLUETOOTH_ADVERTISE
+  android.permission.BLUETOOTH_ADVERTISE \
+  android.permission.ACCESS_COARSE_LOCATION \
+  android.permission.ACCESS_FINE_LOCATION \
+  android.permission.NEARBY_WIFI_DEVICES
 do
   pm grant "$PKG" "$PERM" >/dev/null 2>&1 || true
 done

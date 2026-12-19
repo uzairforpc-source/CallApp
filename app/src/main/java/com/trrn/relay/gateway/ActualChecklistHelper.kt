@@ -2,10 +2,13 @@ package com.trrn.relay.gateway
 
 import android.Manifest
 import android.app.role.RoleManager
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
@@ -13,6 +16,7 @@ import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import java.io.File
+import java.net.NetworkInterface
 
 data class SetupCheckItem(
     val id: String,
@@ -23,11 +27,17 @@ data class SetupCheckItem(
 )
 
 object ActualChecklistHelper {
-    fun runChecks(context: Context): List<SetupCheckItem> {
-        val rootOk = hasRootAccess()
+    fun runChecks(context: Context, forceRootRecheck: Boolean = false): List<SetupCheckItem> {
+        val rootOk = hasRootAccess(forceRecheck = forceRootRecheck)
         val moduleOk = hasHelperPermissions(context)
         val simOk = hasActiveSim(context)
         val permsOk = hasRuntimePermissions(context)
+        val bluetoothPermOk = hasBluetoothPermissions(context)
+        val bluetoothOn = isBluetoothEnabled(context)
+        val bluetoothOk = bluetoothPermOk && bluetoothOn
+        val wifiPermOk = hasWifiAndLocationPermissions(context)
+        val wifiOrHotspotOn = isWifiEnabled(context) || isHotspotActive()
+        val wifiOk = wifiPermOk && wifiOrHotspotOn
         val bgOk = isBackgroundAlwaysAllowed(context)
         val dialerOk = isDefaultDialer(context)
 
@@ -36,7 +46,7 @@ object ActualChecklistHelper {
                 id = "root",
                 title = "Root Access",
                 ok = rootOk,
-                fixHint = if (rootOk) "Root access is active." else "Open your root manager (Magisk) and allow Root access for Simple Call.",
+                fixHint = if (rootOk) "Root access is active (single persistent shell — no toast spam)." else "Open your root manager (Magisk) and allow Root access for Simple Call.",
                 actionLabel = if (rootOk) null else "Request Root"
             ),
             SetupCheckItem(
@@ -72,10 +82,45 @@ object ActualChecklistHelper {
             ),
             SetupCheckItem(
                 id = "permissions",
-                title = "Phone, SMS & Mic Permissions",
+                title = "Phone, SMS, Contacts & Mic Permissions",
                 ok = permsOk,
-                fixHint = if (permsOk) "All phone and microphone permissions granted." else "Tap Allow so the app can place calls and send audio.",
+                fixHint = if (permsOk) {
+                    "All phone, SMS, contacts, call log, notification, and mic permissions granted."
+                } else {
+                    "Missing: ${missingRuntimePermissions(context).joinToString(", ") { shortPermName(it) }}."
+                },
                 actionLabel = if (permsOk) null else "Allow Permissions"
+            ),
+            SetupCheckItem(
+                id = "bluetooth",
+                title = "Bluetooth Auto-Wake & Hotspot Signal",
+                ok = bluetoothOk,
+                fixHint = when {
+                    !bluetoothPermOk -> "Grant Bluetooth permissions so this phone can signal your Actor iPhone."
+                    !bluetoothOn -> "Bluetooth is off — turn it on for auto-wake and Hotspot signaling."
+                    else -> "Bluetooth is on and ready to signal your Actor iPhone."
+                },
+                actionLabel = when {
+                    !bluetoothPermOk -> "Allow Bluetooth"
+                    !bluetoothOn -> "Turn On BT"
+                    else -> null
+                }
+            ),
+            SetupCheckItem(
+                id = "wifi",
+                title = "Wi-Fi, Location & Hotspot",
+                ok = wifiOk,
+                fixHint = when {
+                    !wifiPermOk -> "Allow Location / Nearby Wi-Fi so the app reads Wi-Fi names without extra root calls."
+                    !wifiOrHotspotOn -> "Wi-Fi and Hotspot are both off — turn on Wi-Fi or Hotspot so phones connect."
+                    isWifiEnabled(context) -> "Wi-Fi is on and location permissions are ready."
+                    else -> "Hotspot is active and ready for your Actor iPhone."
+                },
+                actionLabel = when {
+                    !wifiPermOk -> "Allow Wi-Fi"
+                    !wifiOrHotspotOn -> "Turn On Wi-Fi"
+                    else -> null
+                }
             ),
             SetupCheckItem(
                 id = "background",
@@ -87,13 +132,8 @@ object ActualChecklistHelper {
         )
     }
 
-    fun hasRootAccess(): Boolean {
-        return runCatching {
-            val proc = ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader().readText()
-            val code = proc.waitFor()
-            code == 0 && out.contains("uid=0")
-        }.getOrDefault(false)
+    fun hasRootAccess(forceRecheck: Boolean = false): Boolean {
+        return RootShell.hasRoot(forceRecheck = forceRecheck)
     }
 
     fun hasHelperPermissions(context: Context): Boolean {
@@ -113,12 +153,16 @@ object ActualChecklistHelper {
         return tm.simState == TelephonyManager.SIM_STATE_READY
     }
 
-    fun hasRuntimePermissions(context: Context): Boolean {
+    fun requiredRuntimePermissions(): List<String> {
         val required = mutableListOf(
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.CALL_PHONE,
             Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.RECEIVE_SMS
+            Manifest.permission.RECEIVE_SMS,
+            Manifest.permission.READ_SMS,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.READ_CALL_LOG
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             required.add(Manifest.permission.ANSWER_PHONE_CALLS)
@@ -126,9 +170,129 @@ object ActualChecklistHelper {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             required.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        return required.all {
+        return required
+    }
+
+    fun missingRuntimePermissions(context: Context): List<String> {
+        return requiredRuntimePermissions().filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun hasRuntimePermissions(context: Context): Boolean {
+        return missingRuntimePermissions(context).isEmpty()
+    }
+
+    fun requiredBluetoothPermissions(): List<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            listOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE
+            )
+        } else {
+            emptyList()
+        }
+    }
+
+    fun hasBluetoothPermissions(context: Context): Boolean {
+        return requiredBluetoothPermissions().all {
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
         }
+    }
+
+    fun isBluetoothEnabled(context: Context): Boolean {
+        return runCatching {
+            val bm = context.getSystemService(BluetoothManager::class.java)
+            bm?.adapter?.isEnabled == true
+        }.getOrDefault(false)
+    }
+
+    fun enableBluetoothViaRootOrSettings(context: Context): Pair<Boolean, String> {
+        if (RootShell.hasRoot()) {
+            RootShell.exec("svc bluetooth enable 2>/dev/null || cmd bluetooth_manager enable 2>/dev/null")
+            Thread.sleep(800L)
+            if (isBluetoothEnabled(context)) {
+                return true to "Bluetooth turned on."
+            }
+        }
+        runCatching {
+            val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+        return isBluetoothEnabled(context) to "Turn on Bluetooth to enable auto-wake and Hotspot signaling."
+    }
+
+    fun requiredWifiAndLocationPermissions(): List<String> {
+        val perms = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
+        return perms
+    }
+
+    fun hasWifiAndLocationPermissions(context: Context): Boolean {
+        return requiredWifiAndLocationPermissions().all {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun isWifiEnabled(context: Context): Boolean {
+        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        return runCatching { wifi?.isWifiEnabled == true }.getOrDefault(false)
+    }
+
+    fun isHotspotActive(): Boolean {
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { nif ->
+                if (nif.isLoopback || !nif.isUp) return@any false
+                val name = nif.name.lowercase()
+                (name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") || name == "wlan1") &&
+                    nif.inetAddresses.toList().any { !it.isLoopbackAddress }
+            }
+        }.getOrDefault(false)
+    }
+
+    fun enableWifiViaRootOrSettings(context: Context): Pair<Boolean, String> {
+        if (RootShell.hasRoot()) {
+            RootShell.exec("svc wifi enable 2>/dev/null || cmd wifi set-wifi-enabled enabled 2>/dev/null")
+            Thread.sleep(900L)
+            if (isWifiEnabled(context)) {
+                return true to "Wi-Fi turned on."
+            }
+        }
+        runCatching {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Intent(Settings.Panel.ACTION_WIFI)
+            } else {
+                Intent(Settings.ACTION_WIFI_SETTINGS)
+            }.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+        return isWifiEnabled(context) to "Turn on Wi-Fi so both phones can reconnect."
+    }
+
+    fun grantAllRuntimePermissionsViaRoot(context: Context) {
+        if (!RootShell.hasRoot()) return
+        val pkg = context.packageName
+        val allPerms = (requiredRuntimePermissions() + requiredBluetoothPermissions() + requiredWifiAndLocationPermissions()).distinct()
+        val script = buildString {
+            allPerms.forEach { perm ->
+                append("pm grant $pkg $perm >/dev/null 2>&1 || true; ")
+            }
+        }
+        RootShell.exec(script)
     }
 
     fun isBackgroundAlwaysAllowed(context: Context): Boolean {
@@ -150,16 +314,15 @@ object ActualChecklistHelper {
 
     fun requestDefaultDialerViaRootOrSystem(context: Context): Pair<Boolean, String> {
         val pkg = context.packageName
-        val rootOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            runCatching {
-                val proc = ProcessBuilder("su", "-c", "cmd role add-role-holder android.app.role.DIALER $pkg").start()
-                proc.waitFor() == 0
-            }.getOrDefault(false)
+        val rootOk = if (RootShell.hasRoot()) {
+            val cmd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "cmd role add-role-holder android.app.role.DIALER $pkg"
+            } else {
+                "telecom set-default-dialer $pkg"
+            }
+            RootShell.exec(cmd).ok
         } else {
-            runCatching {
-                val proc = ProcessBuilder("su", "-c", "telecom set-default-dialer $pkg").start()
-                proc.waitFor() == 0
-            }.getOrDefault(false)
+            false
         }
 
         if (rootOk && isDefaultDialer(context)) {
@@ -183,11 +346,12 @@ object ActualChecklistHelper {
 
     fun allowBackgroundViaRootOrSettings(context: Context): Boolean {
         val pkg = context.packageName
-        val rootDone = runCatching {
+        val rootDone = if (RootShell.hasRoot()) {
             val cmd = "dumpsys deviceidle whitelist +$pkg && appops set $pkg RUN_IN_BACKGROUND allow && appops set $pkg RUN_ANY_IN_BACKGROUND allow"
-            val proc = ProcessBuilder("su", "-c", cmd).start()
-            proc.waitFor() == 0
-        }.getOrDefault(false)
+            RootShell.exec(cmd).ok
+        } else {
+            false
+        }
 
         if (!rootDone && !isBackgroundAlwaysAllowed(context)) {
             runCatching {
@@ -210,10 +374,10 @@ object ActualChecklistHelper {
         val prop = """
             id=trrn_relay_gateway
             name=Simple Call System Power Module
-            version=v1.8.1
-            versionCode=14
+            version=v1.8.2
+            versionCode=15
             author=Simple Call
-            description=Magisk/KernelSU/APatch priv-app module granting call audio capture/routing, virtual 3.5mm routing, auto-start on boot, and easy in-place APK updates.
+            description=Magisk/KernelSU/APatch priv-app module granting call audio capture/routing, virtual 3.5mm routing, Bluetooth/Wi-Fi permissions, auto-start on boot, and easy in-place APK updates.
         """.trimIndent()
         val privXml = """
             <?xml version="1.0" encoding="utf-8"?>
@@ -243,7 +407,7 @@ object ActualChecklistHelper {
             cmd appops set "${'$'}PKG" CALL_PHONE allow >/dev/null 2>&1 || true
             cmd appops set "${'$'}PKG" SEND_SMS allow >/dev/null 2>&1 || true
             cmd appops set "${'$'}PKG" RECEIVE_SMS allow >/dev/null 2>&1 || true
-            for PERM in android.permission.RECORD_AUDIO android.permission.READ_PHONE_STATE android.permission.CALL_PHONE android.permission.ANSWER_PHONE_CALLS android.permission.READ_CALL_LOG android.permission.RECEIVE_SMS android.permission.READ_SMS android.permission.SEND_SMS android.permission.READ_CONTACTS android.permission.POST_NOTIFICATIONS android.permission.BLUETOOTH_SCAN android.permission.BLUETOOTH_CONNECT android.permission.BLUETOOTH_ADVERTISE; do
+            for PERM in android.permission.RECORD_AUDIO android.permission.READ_PHONE_STATE android.permission.CALL_PHONE android.permission.ANSWER_PHONE_CALLS android.permission.READ_CALL_LOG android.permission.RECEIVE_SMS android.permission.READ_SMS android.permission.SEND_SMS android.permission.READ_CONTACTS android.permission.POST_NOTIFICATIONS android.permission.BLUETOOTH_SCAN android.permission.BLUETOOTH_CONNECT android.permission.BLUETOOTH_ADVERTISE android.permission.ACCESS_COARSE_LOCATION android.permission.ACCESS_FINE_LOCATION android.permission.NEARBY_WIFI_DEVICES; do
               pm grant "${'$'}PKG" "${'$'}PERM" >/dev/null 2>&1 || true
             done
             cmd role add-role-holder android.app.role.DIALER "${'$'}PKG" >/dev/null 2>&1 || telecom set-default-dialer "${'$'}PKG" >/dev/null 2>&1 || true
@@ -267,23 +431,18 @@ EOF
             if command -v chcon >/dev/null 2>&1; then chcon -R u:object_r:system_file:s0 $moduleDir/system 2>/dev/null || true; fi
         """.trimIndent()
 
-        return runCatching {
-            val proc = ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader().readText()
-            val code = proc.waitFor()
-            if (code == 0) {
-                true to "System Power Module v1.8.1 installed! Reboot once to activate new permissions."
-            } else {
-                false to "Could not install module: ${out.ifBlank { "Root permission denied" }}"
-            }
-        }.getOrElse { err ->
-            false to "Root command failed: ${err.message}"
+        val res = RootShell.exec(script, timeoutMs = 20_000L)
+        return if (res.ok) {
+            true to "System Power Module v1.8.2 installed! Reboot once to activate new permissions."
+        } else {
+            false to "Could not install module: ${res.output.ifBlank { "Root permission denied" }}"
         }
     }
 
     /**
-     * Installs an updated Simple Call APK in-place over the existing priv-app using Root
-     * (no uninstall, no reboot when signed with the same key).
+     * Installs an updated Simple Call APK in-place over the existing app using the persistent
+     * root shell. Stages via /data/local/tmp so Magisk/KernelSU/APatch SELinux policies never
+     * block `pm install` from reading the app's private cache folder.
      */
     fun installApkUpdateViaRoot(context: Context, apkUri: Uri): Pair<Boolean, String> {
         val tempFile = File(context.cacheDir, "pending_update.apk")
@@ -292,19 +451,19 @@ EOF
                 tempFile.outputStream().use { output -> input.copyTo(output) }
             } ?: return false to "Could not read selected APK file."
 
-            val safePath = tempFile.absolutePath
-            val cmd = "chmod 0644 \"$safePath\" && pm install -r -d -g \"$safePath\""
-            val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader().readText().trim()
-            val code = proc.waitFor()
+            val safeSrc = tempFile.absolutePath
+            val stagedPath = "/data/local/tmp/trrn_pending_update.apk"
+            val cmd = "cp \"$safeSrc\" \"$stagedPath\" && chmod 0644 \"$stagedPath\" && pm install -r -d -g \"$stagedPath\"; __rc=\$?; rm -f \"$stagedPath\"; (exit \$__rc)"
+            val res = RootShell.exec(cmd, timeoutMs = 60_000L)
             runCatching { tempFile.delete() }
+            val out = res.output.trim()
 
             when {
-                code == 0 && out.contains("Success", ignoreCase = true) -> {
+                res.ok && out.contains("Success", ignoreCase = true) -> {
                     true to "Updated cleanly! No uninstall or reboot needed."
                 }
                 out.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", ignoreCase = true) -> {
-                    false to "Signature mismatch from an older build. Do one final uninstall/reinstall with the new APK; all future builds share one cached signing key for instant in-place updates."
+                    false to "Signature mismatch from an older build. Uninstall once and install this v1.8.2 APK — all future builds use the permanent shared signing key."
                 }
                 else -> {
                     false to "Update failed: ${out.ifBlank { "Root permission denied" }}"
@@ -313,6 +472,27 @@ EOF
         }.getOrElse { err ->
             runCatching { tempFile.delete() }
             false to "Update failed: ${err.message}"
+        }
+    }
+
+    private fun shortPermName(permission: String): String {
+        return when (permission) {
+            Manifest.permission.READ_PHONE_STATE -> "Phone State"
+            Manifest.permission.CALL_PHONE -> "Phone Calls"
+            Manifest.permission.ANSWER_PHONE_CALLS -> "Answer Calls"
+            Manifest.permission.RECORD_AUDIO -> "Microphone"
+            Manifest.permission.RECEIVE_SMS -> "Receive SMS"
+            Manifest.permission.READ_SMS -> "Read SMS"
+            Manifest.permission.SEND_SMS -> "Send SMS"
+            Manifest.permission.READ_CONTACTS -> "Contacts"
+            Manifest.permission.READ_CALL_LOG -> "Call Log"
+            Manifest.permission.POST_NOTIFICATIONS -> "Notifications"
+            Manifest.permission.BLUETOOTH_SCAN -> "BT Scan"
+            Manifest.permission.BLUETOOTH_CONNECT -> "BT Connect"
+            Manifest.permission.BLUETOOTH_ADVERTISE -> "BT Advertise"
+            Manifest.permission.ACCESS_FINE_LOCATION -> "Location"
+            Manifest.permission.NEARBY_WIFI_DEVICES -> "Nearby Wi-Fi"
+            else -> permission.substringAfterLast('.')
         }
     }
 }

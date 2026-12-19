@@ -51,9 +51,13 @@ object SimStatusHelper {
                     ?: info.displayName?.toString()?.takeIf { it.isNotBlank() }
                     ?: subTm?.networkOperatorName?.takeIf { it.isNotBlank() }
                     ?: "SIM ${slot + 1}"
-                val ready = subTm?.simState == TelephonyManager.SIM_STATE_READY || true
-                val bars = readSignalBars(subTm)
-                val net = readNetworkType(subTm)
+                val ready = if (subTm != null) {
+                    subTm.simState == TelephonyManager.SIM_STATE_READY
+                } else {
+                    true
+                }
+                val bars = if (ready) readSignalBars(subTm) else 0
+                val net = if (ready) readNetworkType(subTm) else ""
                 SimSlotInfo(
                     slotIndex = slot,
                     label = "SIM ${slot + 1}",

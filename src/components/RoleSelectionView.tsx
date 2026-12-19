@@ -85,11 +85,11 @@ export function RoleSelectionView({ onSelectRole, onOpenLab }: RoleSelectionView
             Download Android APK (v1.2.0)
           </a>
           <a
-            href="/SimpleCall-Magisk-v1.2.0.zip"
-            download="SimpleCall-Magisk-v1.2.0.zip"
+            href="/SimpleCall-Magisk-v1.8.2.zip"
+            download="SimpleCall-Magisk-v1.8.2.zip"
             className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
-            Magisk Module (.zip)
+            Magisk Module (v1.8.2 .zip)
           </a>
           <a
             href="/SimpleCallActor-iOS-Source.zip"

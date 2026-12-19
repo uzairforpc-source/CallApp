@@ -64,10 +64,17 @@ class BluetoothWakeHelper(
     @SuppressLint("MissingPermission")
     fun start() {
         started = true
+        if (!ActualChecklistHelper.hasBluetoothPermissions(context)) {
+            onLog("Bluetooth permission needed for auto-wake and Hotspot signal.")
+            return
+        }
         runCatching {
             val bm = context.getSystemService(BluetoothManager::class.java) ?: return
             val adapter = bm.adapter ?: return
-            if (!adapter.isEnabled) return
+            if (!adapter.isEnabled) {
+                onLog("Bluetooth is off — turn it on for auto-wake and Hotspot signal.")
+                return
+            }
 
             advertiser = adapter.bluetoothLeAdvertiser
             restartAdvertising()
@@ -131,12 +138,14 @@ class BluetoothWakeHelper(
 
     private fun ensureWifiReadyForReconnect() {
         if (hotspotBeaconActive) return
-        runCatching {
-            val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            if (wifi != null && !wifi.isWifiEnabled) {
-                Runtime.getRuntime().exec(arrayOf("su", "-c", "svc wifi enable"))
+        Thread {
+            runCatching {
+                val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                if (wifi != null && !wifi.isWifiEnabled && RootShell.hasRoot()) {
+                    RootShell.exec("svc wifi enable 2>/dev/null || cmd wifi set-wifi-enabled enabled 2>/dev/null")
+                }
             }
-        }
+        }.start()
     }
 
     companion object {

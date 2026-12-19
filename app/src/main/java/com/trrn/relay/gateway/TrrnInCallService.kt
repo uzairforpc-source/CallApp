@@ -101,8 +101,8 @@ object TelecomStateRegistry {
         val state = call.details?.state ?: Call.STATE_NEW
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             _callDirection.value = if (call.details?.callDirection == Call.Details.DIRECTION_INCOMING) "in" else "out"
-        } else if (state == Call.STATE_RINGING) {
-            _callDirection.value = "in"
+        } else {
+            _callDirection.value = if (state == Call.STATE_RINGING) "in" else "out"
         }
         if (_callDirection.value == "in" || state == Call.STATE_RINGING) {
             _activeRequestId.value = java.util.UUID.randomUUID().toString()
@@ -299,8 +299,8 @@ object TelecomStateRegistry {
                         }
                     }
                     Thread {
-                        runCatching {
-                            ProcessBuilder("su", "-c", "input keyevent 6").start().waitFor()
+                        if (RootShell.hasRoot()) {
+                            RootShell.exec("input keyevent 6")
                         }
                     }.start()
                 }

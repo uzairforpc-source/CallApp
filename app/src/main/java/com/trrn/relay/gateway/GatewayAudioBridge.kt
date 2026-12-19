@@ -73,8 +73,8 @@ class GatewayAudioBridge(
             "/data/adb/magisk"
         ).any { java.io.File(it).exists() }
 
-        val telephonySink = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            .firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
+        val telephonySink = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_TELEPHONY }
 
         val status = when {
             !hasCapture || !hasRouting -> AudioHalStatus.NO_ROOT_PRIVILEGE
@@ -191,6 +191,11 @@ class GatewayAudioBridge(
 
         if (initializedRecord == null) {
             onDiagnostic("ERROR: Both VOICE_CALL and VOICE_DOWNLINK capture failed. Downlink audio unavailable.")
+            runCatching {
+                audioTrack?.stop()
+                audioTrack?.release()
+            }
+            audioTrack = null
             return report.copy(
                 halStatus = AudioHalStatus.UNSUPPORTED_VOICE_CALL_SOURCE,
                 diagnosticMessage = "HAL rejected VOICE_CALL and VOICE_DOWNLINK AudioRecord sources."

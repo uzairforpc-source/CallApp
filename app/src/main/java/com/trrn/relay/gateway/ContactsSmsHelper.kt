@@ -117,16 +117,22 @@ object ContactsSmsHelper {
             val sm = context.getSystemService(SubscriptionManager::class.java)
             val sub = sm?.activeSubscriptionInfoList.orEmpty().firstOrNull { it.simSlotIndex == simSlot }
             val smsManager: SmsManager = if (sub != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    context.getSystemService(SmsManager::class.java).createForSubscriptionId(sub.subscriptionId)
+                val modern = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    context.getSystemService(SmsManager::class.java)?.createForSubscriptionId(sub.subscriptionId)
                 } else {
+                    null
+                }
+                modern ?: run {
                     @Suppress("DEPRECATION")
                     SmsManager.getSmsManagerForSubscriptionId(sub.subscriptionId)
                 }
             } else {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val modern = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     context.getSystemService(SmsManager::class.java)
                 } else {
+                    null
+                }
+                modern ?: run {
                     @Suppress("DEPRECATION")
                     SmsManager.getDefault()
                 }

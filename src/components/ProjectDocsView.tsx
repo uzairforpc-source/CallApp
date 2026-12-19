@@ -20,11 +20,11 @@ export function ProjectDocsView() {
             Download APK (v1.2.0)
           </a>
           <a
-            href="/SimpleCall-Magisk-v1.2.0.zip"
-            download="SimpleCall-Magisk-v1.2.0.zip"
+            href="/SimpleCall-Magisk-v1.8.2.zip"
+            download="SimpleCall-Magisk-v1.8.2.zip"
             className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
-            Magisk Module (v1.2.0 .zip)
+            Magisk Module (v1.8.2 .zip)
           </a>
           <a
             href="/SimpleCallActor-iOS-Source.zip"
@@ -41,8 +41,8 @@ export function ProjectDocsView() {
           <h2 className="text-base font-semibold text-slate-900">1. Actual Phone (Android SIM Host)</h2>
           <ol className="mt-3 list-decimal space-y-2.5 pl-5 text-xs leading-relaxed text-slate-600">
             <li>
-              Flash <span className="font-mono">SimpleCall-Magisk-v1.2.0.zip</span> in Magisk, KernelSU, or APatch and
-              reboot once so Simple Call receives Call Audio and background permissions.
+              Flash <span className="font-mono">SimpleCall-Magisk-v1.8.2.zip</span> in Magisk, KernelSU, or APatch and
+              reboot once so Simple Call receives Call Audio, Bluetooth/Wi-Fi, and background permissions.
             </li>
             <li>Open <strong>Simple Call</strong> and pick <strong>Actual</strong>.</li>
             <li>
@@ -63,7 +63,7 @@ export function ProjectDocsView() {
             <li>
               Because Apple&apos;s iOS compiler and <span className="font-mono">iPhoneOS.sdk</span> run strictly on
               macOS, push to GitHub to build <span className="font-mono">SimpleCallActor-SideStore.ipa</span> on
-              GitHub&apos;s free <span className="font-mono">macos-14</span> runner, then install it with{' '}
+              GitHub&apos;s free <span className="font-mono">macos-15</span> runner, then install it with{' '}
               <strong>SideStore</strong>.
             </li>
             <li>

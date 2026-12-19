@@ -67,7 +67,15 @@ class MainActivity : ComponentActivity() {
                         add(Manifest.permission.RECORD_AUDIO)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             add(Manifest.permission.POST_NOTIFICATIONS)
+                            add(Manifest.permission.NEARBY_WIFI_DEVICES)
                         }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            add(Manifest.permission.BLUETOOTH_SCAN)
+                            add(Manifest.permission.BLUETOOTH_CONNECT)
+                            add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                        }
+                        add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                        add(Manifest.permission.ACCESS_FINE_LOCATION)
                         if (role == AppRole.GATEWAY) {
                             add(Manifest.permission.READ_PHONE_STATE)
                             add(Manifest.permission.CALL_PHONE)
@@ -80,7 +88,7 @@ class MainActivity : ComponentActivity() {
                             add(Manifest.permission.READ_CONTACTS)
                             add(Manifest.permission.READ_CALL_LOG)
                         }
-                    }.toTypedArray()
+                    }.distinct().toTypedArray()
                     permissionLauncher.launch(perms)
                 }
 
@@ -126,35 +134,78 @@ class MainActivity : ComponentActivity() {
                             onFixCheckItem = { item ->
                                 when (item.id) {
                                     "root" -> {
-                                        val ok = ActualChecklistHelper.hasRootAccess()
-                                        gatewayService?.setStatusNote(
-                                            if (ok) "Root access granted." else "Please allow Root access in your Magisk app, then tap Refresh."
-                                        )
-                                        gatewayService?.refreshChecklist()
+                                        Thread {
+                                            val ok = ActualChecklistHelper.hasRootAccess(forceRecheck = true)
+                                            runOnUiThread {
+                                                gatewayService?.setStatusNote(
+                                                    if (ok) "Root access granted." else "Please allow Root access in your Magisk app, then tap Refresh."
+                                                )
+                                                gatewayService?.refreshChecklist(forceRootRecheck = true)
+                                            }
+                                        }.start()
                                     }
                                     "module" -> {
-                                        val (_, msg) = ActualChecklistHelper.installHelperModuleViaRoot(this@MainActivity)
-                                        gatewayService?.setStatusNote(msg)
-                                        gatewayService?.refreshChecklist()
+                                        gatewayService?.setStatusNote("Installing System Power Module...")
+                                        Thread {
+                                            val (_, msg) = ActualChecklistHelper.installHelperModuleViaRoot(this@MainActivity)
+                                            runOnUiThread {
+                                                gatewayService?.setStatusNote(msg)
+                                                gatewayService?.refreshChecklist()
+                                            }
+                                        }.start()
                                     }
                                     "dialer" -> {
-                                        val (_, msg) = ActualChecklistHelper.requestDefaultDialerViaRootOrSystem(this@MainActivity)
-                                        gatewayService?.setStatusNote(msg)
-                                        gatewayService?.refreshChecklist()
+                                        Thread {
+                                            val (_, msg) = ActualChecklistHelper.requestDefaultDialerViaRootOrSystem(this@MainActivity)
+                                            runOnUiThread {
+                                                gatewayService?.setStatusNote(msg)
+                                                gatewayService?.refreshChecklist()
+                                            }
+                                        }.start()
                                     }
                                     "permissions" -> {
                                         requestPermissionsForRole(AppRole.GATEWAY)
                                     }
+                                    "bluetooth" -> {
+                                        if (!ActualChecklistHelper.hasBluetoothPermissions(this@MainActivity)) {
+                                            requestPermissionsForRole(AppRole.GATEWAY)
+                                        } else {
+                                            Thread {
+                                                val (_, msg) = ActualChecklistHelper.enableBluetoothViaRootOrSettings(this@MainActivity)
+                                                runOnUiThread {
+                                                    gatewayService?.setStatusNote(msg)
+                                                    gatewayService?.refreshChecklist()
+                                                }
+                                            }.start()
+                                        }
+                                    }
+                                    "wifi" -> {
+                                        if (!ActualChecklistHelper.hasWifiAndLocationPermissions(this@MainActivity)) {
+                                            requestPermissionsForRole(AppRole.GATEWAY)
+                                        } else {
+                                            Thread {
+                                                val (_, msg) = ActualChecklistHelper.enableWifiViaRootOrSettings(this@MainActivity)
+                                                runOnUiThread {
+                                                    gatewayService?.setStatusNote(msg)
+                                                    gatewayService?.refreshChecklist()
+                                                }
+                                            }.start()
+                                        }
+                                    }
                                     "background" -> {
-                                        ActualChecklistHelper.allowBackgroundViaRootOrSettings(this@MainActivity)
-                                        gatewayService?.refreshChecklist()
+                                        Thread {
+                                            ActualChecklistHelper.allowBackgroundViaRootOrSettings(this@MainActivity)
+                                            runOnUiThread {
+                                                gatewayService?.refreshChecklist()
+                                            }
+                                        }.start()
                                     }
                                     else -> gatewayService?.refreshChecklist()
                                 }
                             },
                             onRecheckAll = {
                                 gatewayService?.setStatusNote(null)
-                                gatewayService?.refreshChecklist()
+                                gatewayService?.refreshChecklist(forceRootRecheck = true)
                             },
                             onResetPairing = { gatewayService?.resetPairingAndPasscode() },
                             onHangupCall = { gatewayService?.hangupActiveCall() },
@@ -167,9 +218,14 @@ class MainActivity : ComponentActivity() {
                                 apkPickerLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
                             },
                             onUpgradeModule = {
-                                val (_, msg) = ActualChecklistHelper.installHelperModuleViaRoot(this@MainActivity)
-                                gatewayService?.setStatusNote(msg)
-                                gatewayService?.refreshChecklist()
+                                gatewayService?.setStatusNote("Upgrading System Power Module...")
+                                Thread {
+                                    val (_, msg) = ActualChecklistHelper.installHelperModuleViaRoot(this@MainActivity)
+                                    runOnUiThread {
+                                        gatewayService?.setStatusNote(msg)
+                                        gatewayService?.refreshChecklist()
+                                    }
+                                }.start()
                             },
                             onSwitchRole = {
                                 stopService(Intent(this@MainActivity, GatewayForegroundService::class.java))

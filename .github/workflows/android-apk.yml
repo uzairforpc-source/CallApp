@@ -20,11 +20,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: 8.9
-      - name: Persist debug signing key across builds
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: trrn-debug-keystore-v1
+      - name: Verify permanent signing keystore
+        run: |
+          test -f app/signing/trrn-debug.p12
+          keytool -list -storetype PKCS12 -keystore app/signing/trrn-debug.p12 -storepass android -alias androiddebugkey | grep -E "Alias|SHA256|SHA-256|Entry" || true
       - name: Run Android unit tests
         run: gradle testDebugUnitTest
       - name: Build Debug APK

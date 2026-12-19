@@ -252,7 +252,7 @@ fun GatewayDashboardScreen(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("Easy App Update (Root)", fontWeight = FontWeight.SemiBold)
                         Text(
-                            "Pick a downloaded Simple Call APK to update in-place via root — no uninstall or reboot needed once builds share the same signing key.",
+                            "Pick a downloaded Simple Call APK to update in-place via root — all v1.8.2+ builds share one permanent signing key so future updates never hit signature mismatch.",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFF475569)
                         )
@@ -273,7 +273,7 @@ fun GatewayDashboardScreen(
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Upgrade System Power Module (v1.8.1)")
+                            Text("Upgrade System Power Module (v1.8.2)")
                         }
                     }
                 }

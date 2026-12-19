@@ -37,6 +37,16 @@ class SmartNetworkManager(
     private var lastHotspotSwitchMs = 0L
     private var lastWifiRetryMs = 0L
     private var disconnectedSinceMs = 0L
+    @Volatile private var cachedRootSsid: String? = null
+    @Volatile private var lastSsidNetworkEpoch: Int = -1
+    @Volatile private var lastRootSsidCheckMs: Long = 0L
+    private val networkEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun onNetworkChanged() {
+        networkEpoch.incrementAndGet()
+        cachedRootSsid = null
+        lastRootSsidCheckMs = 0L
+    }
 
     @Volatile
     var currentStatusNote: String = "Auto Wi-Fi/Hotspot ready"
@@ -161,6 +171,13 @@ class SmartNetworkManager(
                 }
 
                 // 3. No Wi-Fi connected (or disconnected > 60s with no saved shared Wi-Fi) — open Hotspot & signal iPhone via BLE
+                if (ActualChecklistHelper.isHotspotActive()) {
+                    hotspotActive.set(true)
+                    onHotspotSignalChanged(true, prefs.getHotspotSsid().take(12))
+                    updateStatus("Hotspot active (${prefs.getHotspotSsid()}) — signaling iPhone via Bluetooth")
+                    delay(10_000L)
+                    continue
+                }
                 if ((currentSsid == null && now - disconnectedSinceMs > 20_000L) ||
                     (savedSsids.isNotEmpty() && now - disconnectedSinceMs > 75_000L)) {
                     if (now - lastHotspotSwitchMs > 30_000L) {
@@ -193,7 +210,7 @@ class SmartNetworkManager(
     }
 
     fun readCurrentWifiSsid(): String? {
-        // 1. Try standard WifiManager first
+        // 1. Try standard WifiManager first (zero root / zero toast when Location permission is granted)
         val fromApi = runCatching {
             @Suppress("DEPRECATION")
             val info = wifiManager?.connectionInfo
@@ -201,10 +218,27 @@ class SmartNetworkManager(
                 it.isNotBlank() && !it.equals("<unknown ssid>", ignoreCase = true) && it != "0x"
             }
         }.getOrNull()
-        if (!fromApi.isNullOrBlank()) return fromApi
+        if (!fromApi.isNullOrBlank()) {
+            cachedRootSsid = fromApi
+            lastSsidNetworkEpoch = networkEpoch.get()
+            return fromApi
+        }
 
-        // 2. Root fallback (bypasses Android 10+ location restriction for reading SSID)
-        return runCatching {
+        // 2. Reuse cached result (even null) if network hasn't changed recently (prevents repeated root calls)
+        val epoch = networkEpoch.get()
+        val nowMs = System.currentTimeMillis()
+        if (lastSsidNetworkEpoch == epoch && (cachedRootSsid != null || nowMs - lastRootSsidCheckMs < 60_000L)) {
+            return cachedRootSsid
+        }
+        if (wifiManager?.isWifiEnabled != true) {
+            cachedRootSsid = null
+            lastSsidNetworkEpoch = epoch
+            lastRootSsidCheckMs = nowMs
+            return null
+        }
+
+        // 3. Root fallback via single persistent RootShell
+        val fromRoot = runCatching {
             val out = runSu("cmd wifi status 2>/dev/null || dumpsys wifi 2>/dev/null | grep -m1 'SSID:'")
             val regex = Regex("""SSID:\s*"?([^",\n\r]+)"?""")
             regex.find(out)?.groupValues?.getOrNull(1)
@@ -212,6 +246,10 @@ class SmartNetworkManager(
                 ?.removeSurrounding("\"")
                 ?.takeIf { it.isNotBlank() && !it.equals("<unknown ssid>", ignoreCase = true) }
         }.getOrNull()
+        cachedRootSsid = fromRoot
+        lastSsidNetworkEpoch = epoch
+        lastRootSsidCheckMs = nowMs
+        return fromRoot
     }
 
     private fun findVisibleSharedWifi(savedSsids: List<String>): String? {
@@ -220,7 +258,8 @@ class SmartNetworkManager(
             val scan = runSu("cmd wifi list-scan-results 2>/dev/null")
             if (scan.isBlank()) return@runCatching null
             savedSsids.firstOrNull { ssid ->
-                scan.contains(ssid, ignoreCase = true)
+                val tokenRegex = Regex("(?i)(?:^|\\s|\")" + Regex.escape(ssid) + "(?:\\s|\"|$)")
+                scan.lines().any { line -> tokenRegex.containsMatchIn(line) }
             }
         }.getOrNull()
     }
@@ -231,18 +270,23 @@ class SmartNetworkManager(
 
     private fun forceConnectWifiViaRoot(ssid: String): Boolean {
         val safeSsid = ssid.replace("'", "'\"'\"'")
-        // Look up the existing saved networkId so we don't need the Wi-Fi password
+        // Look up the existing saved networkId so we can select it via wpa_cli without needing the password
         val listOut = runSu("cmd wifi list-networks 2>/dev/null")
+        val tokenRegex = Regex("(?i)(?:^|\\s|\")" + Regex.escape(ssid) + "(?:\\s|\"|$)")
         val netId = listOut.lines().firstOrNull { line ->
-            line.contains(ssid, ignoreCase = true)
+            tokenRegex.containsMatchIn(line)
         }?.trim()?.split(Regex("\\s+"))?.firstOrNull()?.takeIf { it.all(Char::isDigit) }
 
         if (netId != null) {
-            runSu("cmd wifi connect-network $netId 2>/dev/null || cmd wifi enable-network $netId 2>/dev/null")
-            return true
+            val out = runSu(
+                "wpa_cli -i wlan0 enable_network $netId 2>/dev/null && wpa_cli -i wlan0 select_network $netId 2>/dev/null"
+            )
+            if (out.contains("OK", ignoreCase = true)) {
+                return true
+            }
         }
         val res = runSu("cmd wifi connect-network '$safeSsid' open 2>/dev/null")
-        return !res.contains("error", ignoreCase = true)
+        return res.isNotBlank() && !res.contains("error", ignoreCase = true) && !res.contains("usage", ignoreCase = true)
     }
 
     private fun enableHotspotViaRoot(ssid: String, password: String): Boolean {
@@ -272,11 +316,7 @@ class SmartNetworkManager(
     }
 
     private fun runSu(command: String): String {
-        return runCatching {
-            val proc = ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
-            val out = proc.inputStream.bufferedReader().readText()
-            proc.waitFor()
-            out
-        }.getOrDefault("")
+        if (!RootShell.hasRoot()) return ""
+        return RootShell.exec(command).output
     }
 }
