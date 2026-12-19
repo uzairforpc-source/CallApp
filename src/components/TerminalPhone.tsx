@@ -78,8 +78,6 @@ interface TerminalPhoneProps {
   onToggleSpeaker: () => void;
   aecEnabled: boolean;
   onToggleAec: (enabled: boolean) => void;
-  remoteHostAddress: string;
-  onSaveRemoteHost: (next: string) => void;
   recents: RecentCallEntry[];
   contacts: ContactEntry[];
   contactStatusNote: string | null;
@@ -133,7 +131,6 @@ export function TerminalPhone(props: TerminalPhoneProps) {
   const [composeTo, setComposeTo] = useState('');
   const [composeBody, setComposeBody] = useState('');
   const [recentsFilter, setRecentsFilter] = useState<'all' | 'missed'>('all');
-  const [remoteDraft, setRemoteDraft] = useState(props.remoteHostAddress);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -1078,28 +1075,6 @@ export function TerminalPhone(props: TerminalPhoneProps) {
                     className="w-full rounded-lg border border-slate-200 bg-white py-2 font-medium text-slate-800 hover:bg-slate-50"
                   >
                     Unpair &amp; Enter Different Passcode
-                  </button>
-                </div>
-
-                <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-3">
-                  <p className="font-semibold text-slate-900">Auto-Reconnect Across Networks</p>
-                  <p className="text-[11px] leading-relaxed text-slate-500">
-                    Same Wi-Fi/Hotspot reconnects automatically. Across separate internet networks, add a Tailscale VPN
-                    IP or <span className="font-mono">wss://</span> relay URL:
-                  </p>
-                  <input
-                    type="text"
-                    value={remoteDraft}
-                    onChange={(e) => setRemoteDraft(e.target.value)}
-                    placeholder="Tailscale IP or wss://relay.example.com"
-                    className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => props.onSaveRemoteHost(remoteDraft)}
-                    className="w-full rounded-lg bg-[#34C759] py-1.5 font-medium text-white hover:bg-emerald-600"
-                  >
-                    Save Remote Host
                   </button>
                 </div>
 

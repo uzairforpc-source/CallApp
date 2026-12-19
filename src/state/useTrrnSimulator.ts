@@ -62,7 +62,6 @@ export interface UssdSession {
 const ROLE_STORAGE_KEY = 'simple_call_role';
 const BOUND_STORAGE_KEY = 'simple_call_bound';
 const PAIRED_IP_STORAGE_KEY = 'simple_call_host_ip';
-const REMOTE_HOST_STORAGE_KEY = 'simple_call_remote_host';
 const RECENTS_STORAGE_KEY = 'simple_call_recents';
 const CONTACTS_STORAGE_KEY = 'simple_call_contacts';
 const SMS_STORAGE_KEY = 'simple_call_sms';
@@ -227,14 +226,6 @@ function loadStoredSms(): SmsMessageEntry[] {
   return INITIAL_SMS;
 }
 
-function loadStoredRemoteHost(): string {
-  try {
-    return localStorage.getItem(REMOTE_HOST_STORAGE_KEY) ?? '';
-  } catch {
-    return '';
-  }
-}
-
 const INITIAL_CHECKS: ActualCheckItem[] = [
   {
     id: 'root',
@@ -341,7 +332,6 @@ export function useTrrnSimulator() {
       return '192.168.1.42';
     }
   });
-  const [remoteHostAddress, setRemoteHostAddress] = useState<string>(() => loadStoredRemoteHost());
   const [discoveredGateways, setDiscoveredGateways] = useState<DiscoveredGateway[]>([]);
   const [backoffAttempt, setBackoffAttempt] = useState(0);
   const [recents, setRecents] = useState<RecentCallEntry[]>(() => loadStoredRecents());
@@ -947,22 +937,6 @@ export function useTrrnSimulator() {
     [sendSms],
   );
 
-  const saveRemoteHostAddress = useCallback(
-    (next: string) => {
-      const trimmed = next.trim();
-      setRemoteHostAddress(trimmed);
-      try {
-        localStorage.setItem(REMOTE_HOST_STORAGE_KEY, trimmed);
-      } catch {
-        // ignore
-      }
-      if (trimmed) {
-        pushGatewayLog(`Saved Remote/VPN host (${trimmed}) for cross-network auto-reconnect.`);
-      }
-    },
-    [pushGatewayLog],
-  );
-
   const simulateNetworkDrop = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current);
@@ -1149,8 +1123,6 @@ export function useTrrnSimulator() {
     aecEnabled,
     setAecEnabled,
     savedGatewayIp,
-    remoteHostAddress,
-    saveRemoteHostAddress,
     discoveredGateways,
     recents,
     contacts,

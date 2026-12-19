@@ -559,7 +559,7 @@ class GatewayForegroundService : Service() {
     private fun startWebSocketServer() {
         val server = TrrnWebSocketServer(InetSocketAddress(TrrnConstants.WS_PORT))
         server.isReuseAddr = true
-        server.connectionLostTimeout = 8
+        server.connectionLostTimeout = 25
         server.start()
         wsServer = server
         startClientWatchdog()
@@ -569,12 +569,12 @@ class GatewayForegroundService : Service() {
         clientWatchdogJob?.cancel()
         clientWatchdogJob = serviceScope.launch {
             while (isActive) {
-                delay(2500L)
+                delay(3000L)
                 if (authenticatedClients.isEmpty()) continue
                 val now = System.currentTimeMillis()
                 val liveCall = TelecomStateRegistry.callState.value
                 val inLiveCall = liveCall == CallState.DIALING || liveCall == CallState.RINGING || liveCall == CallState.ACTIVE
-                val maxIdleMs = if (inLiveCall) 12_000L else 22_000L
+                val maxIdleMs = if (inLiveCall) 15_000L else 35_000L
                 val stale = authenticatedClients.keys.filter { ws ->
                     val last = clientLastSeenMs[ws] ?: 0L
                     !ws.isOpen || (now - last > maxIdleMs)
@@ -1379,6 +1379,8 @@ class GatewayForegroundService : Service() {
                         }
                         startBluetoothWake()
                         serviceScope.launch {
+                            // Let AUTH_OK + HOST_STATUS flush cleanly before streaming full Contacts/SMS/CallLog
+                            delay(350L)
                             val contacts = ContactsSmsHelper.readContacts(this@GatewayForegroundService)
                             val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
                             val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)

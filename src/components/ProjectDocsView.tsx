@@ -80,10 +80,8 @@ export function ProjectDocsView() {
           <h2 className="text-base font-semibold text-slate-900">3. Cross-Network &amp; Unrooted Testing</h2>
           <div className="mt-3 space-y-2.5 text-xs leading-relaxed text-slate-600">
             <p>
-              <strong>Auto-reconnect across networks:</strong> Switching Wi-Fi or Hotspot reconnects automatically with
-              zero passcode. Across separate internet networks behind different routers, add a private VPN (like{' '}
-              <strong>Tailscale</strong>) on both phones and enter the Actual phone&apos;s VPN IP or a{' '}
-              <span className="font-mono">wss://</span> relay URL in Settings.
+              <strong>Auto-reconnect:</strong> Switching between shared Wi-Fi and Hotspot reconnects automatically with
+              zero passcode using saved addresses, UDP presence beacons, and Bonjour discovery.
             </p>
             <p>
               <strong>Testing without root:</strong> Dialing, SIM 1/2 switching, signal bars, and SMS work while open on

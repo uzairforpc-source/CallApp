@@ -414,9 +414,9 @@ struct IosPairingScreen: View {
                     .cornerRadius(18)
                     .shadow(color: .black.opacity(0.05), radius: 8, y: 2)
 
-                    DisclosureGroup("Actual Phone Address / VPN (Optional)", isExpanded: $showManualIp) {
+                    DisclosureGroup("Actual Phone Address (Optional)", isExpanded: $showManualIp) {
                         VStack(spacing: 10) {
-                            TextField("192.168.43.1 or Tailscale IP", text: $client.manualHostIp)
+                            TextField("192.168.43.1", text: $client.manualHostIp)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled(true)
                                 .textFieldStyle(.roundedBorder)
@@ -1323,7 +1323,6 @@ struct IosSmsThreadView: View {
 
 struct IosSettingsView: View {
     @ObservedObject var client: ActorClient
-    @State private var remoteHostDraft = ""
 
     var body: some View {
         NavigationStack {
@@ -1342,7 +1341,7 @@ struct IosSettingsView: View {
                     }
                 }
 
-                Section(header: Text("Bluetooth Auto-Wake (Optional)"), footer: Text("When both paired phones spot each other over Bluetooth, Actor immediately reconnects over Wi-Fi, Hotspot, or VPN. On Android with Root, Wi-Fi can re-enable automatically.")) {
+                Section(header: Text("Bluetooth Auto-Wake (Optional)"), footer: Text("When both paired phones spot each other over Bluetooth, Actor immediately reconnects over Wi-Fi or Hotspot. On Android with Root, Wi-Fi can re-enable automatically.")) {
                     Toggle("Bluetooth Proximity Auto-Wake", isOn: Binding(
                         get: { client.bluetoothWakeEnabled },
                         set: { client.toggleBluetoothWake($0) }
@@ -1350,15 +1349,6 @@ struct IosSettingsView: View {
                     Text(client.bluetoothStatusText)
                         .font(.caption)
                         .foregroundColor(.secondary)
-                }
-
-                Section(header: Text("Auto-Reconnect Across Networks"), footer: Text("On the same Wi-Fi or Hotspot, both phones reconnect automatically. Across separate mobile/Wi-Fi networks, enter the Actual phone's Tailscale VPN IP or wss:// relay URL.")) {
-                    TextField("Tailscale IP or wss://relay.example.com", text: $remoteHostDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                    Button("Save Remote Host & Reconnect") {
-                        client.saveRemoteHostAddress(remoteHostDraft)
-                    }
                 }
 
                 Section(header: Text("Lock Screen & Call Audio"), footer: Text("CallKit shows the native full-screen iPhone call screen with your default ringtone even while locked. Keep Connection Awake keeps the local Wi-Fi link active while locked (pauses during calls and mixes silently with media). If the iPhone is unreachable for 2 seconds, your Actual Android phone rings normally.")) {
@@ -1379,7 +1369,7 @@ struct IosSettingsView: View {
                     ))
                 }
 
-                Section(header: Text("Remembered Device & Config"), footer: Text("Both phones automatically save every Wi-Fi, Hotspot, and VPN (Tailscale) address once connected. For separate mobile/Wi-Fi networks, install free Tailscale on both phones once — their 100.x.x.x address is remembered forever for instant reconnect.")) {
+                Section(header: Text("Remembered Device & Config"), footer: Text("Both phones automatically save every Wi-Fi and Hotspot address once connected for instant reconnection.")) {
                     LabeledContent("Paired Device", value: client.peerDeviceName)
                     if !client.knownHostAddresses.isEmpty {
                         ForEach(client.knownHostAddresses, id: \.self) { addr in
@@ -1409,14 +1399,11 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.8.1")
+                    LabeledContent("Version", value: "1.8.3")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }
             .navigationTitle("Settings")
-            .onAppear {
-                remoteHostDraft = client.remoteHostAddress
-            }
         }
     }
 }

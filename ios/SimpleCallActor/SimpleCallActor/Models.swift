@@ -94,7 +94,6 @@ struct SavedPeerConfig: Codable, Equatable {
     var deviceName: String
     var authToken: String
     var knownAddresses: [String]
-    var remoteHost: String
 }
 
 struct SignalingEnvelope: Codable {

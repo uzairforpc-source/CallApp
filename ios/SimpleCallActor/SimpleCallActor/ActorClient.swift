@@ -42,7 +42,6 @@ final class ActorClient: ObservableObject {
 
     @Published var discoveredHostIp: String? = nil
     @Published var manualHostIp: String = ""
-    @Published var remoteHostAddress: String = ""
     @Published var knownHostAddresses: [String] = []
     @Published var peerDeviceName: String = "Actual Phone"
     @Published var peerDeviceId: String = ""
@@ -59,6 +58,7 @@ final class ActorClient: ObservableObject {
     }
 
     var canPlaceCalls: Bool {
+        isBound &&
         connectionState == .connected &&
         isSocketAlive &&
         webSocketTask?.state == .running &&
@@ -110,13 +110,14 @@ final class ActorClient: ObservableObject {
     private var pendingPasscode: String?
     private var isManualUnpair: Bool = false
     private var lastServerResponseAt: Date = Date.distantPast
+    private var lastWifiIp: String = ""
+    private var consecutiveHeartbeatFailures: Int = 0
     private var activeAudioBridgePort: UInt16? = nil
 
     private let defaults = UserDefaults.standard
     private enum Keys {
         static let deviceId = "actor_device_id"
         static let boundHostIp = "actor_bound_ip"
-        static let remoteHost = "actor_remote_host"
         static let boundToken = "actor_bound_token"
         static let isBound = "actor_is_bound"
         static let recents = "actor_recents_json"
@@ -143,7 +144,6 @@ final class ActorClient: ObservableObject {
 
         self.isBound = defaults.bool(forKey: Keys.isBound)
         self.discoveredHostIp = defaults.string(forKey: Keys.boundHostIp)
-        self.remoteHostAddress = defaults.string(forKey: Keys.remoteHost) ?? ""
         self.manualHostIp = self.discoveredHostIp ?? ""
         self.knownHostAddresses = defaults.stringArray(forKey: Keys.knownAddresses) ?? []
         self.peerDeviceId = defaults.string(forKey: Keys.peerDeviceId) ?? ""
@@ -348,35 +348,27 @@ final class ActorClient: ObservableObject {
         }
     }
 
-    func saveRemoteHostAddress(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        remoteHostAddress = trimmed
-        defaults.set(trimmed, forKey: Keys.remoteHost)
-        if !trimmed.isEmpty {
-            rememberKnownAddresses([trimmed])
-            startDiscovery()
-        }
-    }
-
     func rememberKnownAddresses(_ incoming: [String]) {
         let combined = incoming + knownHostAddresses
         var seen = Set<String>()
         var cleaned: [String] = []
         for raw in combined {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed != "127.0.0.1", trimmed != "0.0.0.0" else { continue }
+            guard !trimmed.isEmpty,
+                  trimmed != "127.0.0.1",
+                  trimmed != "0.0.0.0",
+                  !trimmed.hasPrefix("ws://"),
+                  !trimmed.hasPrefix("wss://") else { continue }
             if seen.insert(trimmed).inserted {
                 cleaned.append(trimmed)
             }
         }
-        // Keep Tailscale/VPN 100.x.x.x & remote wss:// URLs at the top, cap at 12 remembered addresses
         cleaned.sort { a, b in
             func rank(_ s: String) -> Int {
-                if s.hasPrefix("wss://") || s.hasPrefix("ws://") { return 0 }
-                if s.hasPrefix("100.") { return 1 }
-                if s.hasPrefix("192.168.") { return 2 }
-                if s.hasPrefix("10.") { return 3 }
-                return 4
+                if s.hasPrefix("192.168.") { return 0 }
+                if s.hasPrefix("172.20.10.") { return 1 }
+                if s.hasPrefix("10.") { return 2 }
+                return 3
             }
             return rank(a) < rank(b)
         }
@@ -392,8 +384,7 @@ final class ActorClient: ObservableObject {
             deviceId: peerDeviceId,
             deviceName: peerDeviceName,
             authToken: defaults.string(forKey: Keys.boundToken) ?? "",
-            knownAddresses: knownHostAddresses,
-            remoteHost: remoteHostAddress
+            knownAddresses: knownHostAddresses
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -415,12 +406,10 @@ final class ActorClient: ObservableObject {
         defaults.set(true, forKey: Keys.isBound)
         defaults.set(cfg.deviceId, forKey: Keys.peerDeviceId)
         defaults.set(cfg.deviceName, forKey: Keys.peerDeviceName)
-        defaults.set(cfg.remoteHost, forKey: Keys.remoteHost)
         self.isBound = true
         self.peerDeviceId = cfg.deviceId
         self.peerDeviceName = cfg.deviceName
-        self.remoteHostAddress = cfg.remoteHost
-        self.rememberKnownAddresses(cfg.knownAddresses + (cfg.remoteHost.isEmpty ? [] : [cfg.remoteHost]))
+        self.rememberKnownAddresses(cfg.knownAddresses)
         if let firstIp = knownHostAddresses.first {
             self.discoveredHostIp = firstIp
             defaults.set(firstIp, forKey: Keys.boundHostIp)
@@ -672,18 +661,34 @@ final class ActorClient: ObservableObject {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            let signature = "\(path.status)-\(path.availableInterfaces.map { $0.name }.sorted().joined(separator: ","))"
+            let wifiIp = Self.getLocalWiFiAddress() ?? ""
+            let signature = "\(path.status)-\(wifiIp)"
             Task { @MainActor in
+                let prevWifiIp = self.lastWifiIp
                 let changed = !self.lastPathSignature.isEmpty && signature != self.lastPathSignature
                 self.lastPathSignature = signature
-                if path.status == .satisfied && changed && !self.isManualUnpair {
-                    if self.isBound {
-                        self.connectionState = .reconnecting
-                        self.statusDetail = "Network changed — reconnecting..."
-                        self.startDiscovery()
-                    } else if self.connectionState == .disconnected {
-                        self.startDiscovery()
+                self.lastWifiIp = wifiIp
+
+                guard path.status == .satisfied, changed, !self.isManualUnpair else { return }
+
+                // Never knock a healthy live socket into .reconnecting on background cellular/AWDL/utun churn!
+                if self.isSocketAlive && self.webSocketTask?.state == .running {
+                    if self.connectionState != .connected && self.isBound && self.activeSessionToken != nil {
+                        self.connectionState = .connected
+                        self.statusDetail = "Ready"
+                        self.errorBanner = nil
                     }
+                    // If Wi-Fi IP actually changed, probe the existing socket softly instead of tearing it down
+                    if !wifiIp.isEmpty && wifiIp != prevWifiIp {
+                        self.sendHeartbeatProbe()
+                    }
+                    return
+                }
+
+                if self.isBound {
+                    self.startDiscovery()
+                } else if self.connectionState == .disconnected {
+                    self.startDiscovery()
                 }
             }
         }
@@ -692,12 +697,17 @@ final class ActorClient: ObservableObject {
     }
 
     func startDiscovery() {
-        // Never disrupt a healthy live connection
-        if connectionState == .connected && isSocketAlive && webSocketTask?.state == .running {
+        // Never disrupt a healthy live connection — self-heal UI state if anything bumped it
+        if isSocketAlive && webSocketTask?.state == .running {
+            if isBound && activeSessionToken != nil && connectionState != .connected {
+                connectionState = .connected
+                statusDetail = "Ready"
+                errorBanner = nil
+            }
             return
         }
-        // If a connect attempt started very recently (< 2.8s), let its watchdog finish instead of resetting it
-        if connectionState == .connecting && Date().timeIntervalSince(connectStartedAt) < 2.8 {
+        // Let an in-flight connect attempt finish its 7s watchdog instead of resetting it
+        if connectionState == .connecting && Date().timeIntervalSince(connectStartedAt) < 7.0 {
             return
         }
         isManualUnpair = false
@@ -712,7 +722,21 @@ final class ActorClient: ObservableObject {
         }
         discoveredHostIp = defaults.string(forKey: Keys.boundHostIp)
 
-        // 1. Start instant UDP presence beacon listener (reads real packet sender IP via recvfrom)
+        // 1. Try saved bound IP directly in parallel right away (fastest path on same Wi-Fi)
+        if isBound,
+           let savedIp = discoveredHostIp,
+           !savedIp.isEmpty,
+           !savedIp.hasPrefix("ws://"),
+           !savedIp.hasPrefix("wss://"),
+           let token = defaults.string(forKey: Keys.boundToken),
+           !token.isEmpty {
+            let failedRecently = failedHostCooldown[savedIp].map { Date().timeIntervalSince($0) < 2.0 } ?? false
+            if !failedRecently {
+                connectWebSocket(address: savedIp, pin: nil, token: token)
+            }
+        }
+
+        // 2. Start instant UDP presence beacon listener (reads real packet sender IP via recvfrom)
         beaconListener?.stop()
         let listener = UdpBeaconListener(port: ActorConstants.udpDiscoveryPort) { [weak self] foundIp in
             Task { @MainActor in
@@ -723,7 +747,7 @@ final class ActorClient: ObservableObject {
         beaconListener = listener
         listener.start()
 
-        // 2. Start Bonjour/mDNS browsing concurrently
+        // 3. Start Bonjour/mDNS browsing concurrently
         stopBrowser()
         let descriptor = NWBrowser.Descriptor.bonjour(type: ActorConstants.mdnsServiceType, domain: "local.")
         let nwBrowser = NWBrowser(for: descriptor, using: NWParameters.tcp)
@@ -745,19 +769,10 @@ final class ActorClient: ObservableObject {
         }
         nwBrowser.start(queue: .main)
 
-        // 3. Immediately probe saved/remote URLs first, then known IPs & local Wi-Fi subnet in parallel
+        // 4. Probe known local IPs & current Wi-Fi/Hotspot subnet in parallel
         discoveryProbeTask?.cancel()
         discoveryProbeTask = Task { [weak self] in
             guard let self else { return }
-            let remote = await MainActor.run { self.remoteHostAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
-            if !remote.isEmpty && (remote.hasPrefix("ws://") || remote.hasPrefix("wss://")) {
-                await MainActor.run {
-                    if self.isBound, let token = self.defaults.string(forKey: Keys.boundToken), !token.isEmpty {
-                        self.handleHostFound(remote)
-                    }
-                }
-                return
-            }
             await self.probeCommonHostAddresses()
         }
     }
@@ -787,13 +802,9 @@ final class ActorClient: ObservableObject {
 
     private func probeCommonHostAddresses() async {
         var candidates: [String] = []
-        let remote = remoteHostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !remote.isEmpty && !remote.hasPrefix("ws://") && !remote.hasPrefix("wss://") {
-            candidates.append(remote)
-        }
-        // Prioritize every remembered address (Tailscale 100.x.x.x, VPN, Wi-Fi, Hotspot) before subnet scan
+        // Prioritize every remembered local Wi-Fi/Hotspot address before subnet scan
         candidates.append(contentsOf: knownHostAddresses.filter { !$0.hasPrefix("ws://") && !$0.hasPrefix("wss://") })
-        if let saved = defaults.string(forKey: Keys.boundHostIp), !saved.isEmpty {
+        if let saved = defaults.string(forKey: Keys.boundHostIp), !saved.isEmpty, !saved.hasPrefix("ws://"), !saved.hasPrefix("wss://") {
             candidates.append(saved)
         }
         if !manualHostIp.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -876,15 +887,15 @@ final class ActorClient: ObservableObject {
                 }
             } else if discoveredHostIp == nil {
                 connectionState = .disconnected
-                statusDetail = "Actual phone not found yet. Share Wi-Fi/Hotspot or set a Remote/VPN host in Settings."
+                statusDetail = "Actual phone not found yet. Make sure both phones are on the same Wi-Fi or Hotspot."
             }
         }
     }
 
     private func handleHostFound(_ ip: String, bypassCooldown: Bool = false) {
-        if connectionState == .connected && isSocketAlive { return }
-        // Don't kill an active connect handshake started less than 2.8s ago
-        if connectionState == .connecting && Date().timeIntervalSince(connectStartedAt) < 2.8 { return }
+        if isSocketAlive && webSocketTask?.state == .running { return }
+        // Don't kill an active connect handshake started less than 7.0s ago
+        if connectionState == .connecting && Date().timeIntervalSince(connectStartedAt) < 7.0 { return }
         if !bypassCooldown, let failedAt = failedHostCooldown[ip], Date().timeIntervalSince(failedAt) < 2.5 {
             return
         }
@@ -921,7 +932,6 @@ final class ActorClient: ObservableObject {
         }
         let target = discoveredHostIp
             ?? (!manualHostIp.trimmingCharacters(in: .whitespaces).isEmpty ? manualHostIp.trimmingCharacters(in: .whitespaces) : nil)
-            ?? (!remoteHostAddress.trimmingCharacters(in: .whitespaces).isEmpty ? remoteHostAddress.trimmingCharacters(in: .whitespaces) : nil)
 
         guard let address = target else {
             errorBanner = "Actual phone not found yet. Check Wi-Fi or Hotspot, or enter its IP."
@@ -936,17 +946,13 @@ final class ActorClient: ObservableObject {
         pendingPasscode = pin
         activeHostAddress = address
         connectStartedAt = Date()
+        consecutiveHeartbeatFailures = 0
         connectionState = .connecting
         statusDetail = "Connecting to Actual phone..."
 
-        let urlString: String
-        if address.hasPrefix("ws://") || address.hasPrefix("wss://") {
-            urlString = address
-        } else {
-            urlString = "ws://\(address):\(ActorConstants.wsPort)"
-        }
-
-        guard let url = URL(string: urlString) else {
+        let cleanAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanAddr.isEmpty,
+              let url = URL(string: "ws://\(cleanAddr):\(ActorConstants.wsPort)") else {
             errorBanner = "Invalid Actual phone address."
             connectionState = .disconnected
             return
@@ -956,15 +962,18 @@ final class ActorClient: ObservableObject {
         self.webSocketTask = task
         task.resume()
 
-        // Hard 3.2s handshake watchdog so the UI NEVER hangs on "Connecting to Actual phone..."
+        // Start receive loop before sending AUTH so replies are never missed
+        receiveLoop(task: task, hostAddress: cleanAddr)
+
+        // 7.0s handshake watchdog so slower Hotspot / Doze wakeups finish cleanly
         connectWatchdogTask?.cancel()
         connectWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            try? await Task.sleep(nanoseconds: 7_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.webSocketTask === task, !(self.connectionState == .connected && self.isSocketAlive) else { return }
-                self.failedHostCooldown[address] = Date()
-                self.handleSocketClosed(hostAddress: address, task: task)
+                self.failedHostCooldown[cleanAddr] = Date()
+                self.handleSocketClosed(hostAddress: cleanAddr, task: task)
             }
         }
 
@@ -985,8 +994,6 @@ final class ActorClient: ObservableObject {
                 pin: pin
             )
         )
-
-        receiveLoop(task: task, hostAddress: address)
     }
 
     private func receiveLoop(task: URLSessionWebSocketTask, hostAddress: String) {
@@ -1015,6 +1022,27 @@ final class ActorClient: ObservableObject {
             return
         }
         lastServerResponseAt = Date()
+        consecutiveHeartbeatFailures = 0
+
+        // Self-heal: receiving any authenticated message proves this socket is live and connected
+        if isBound && activeSessionToken != nil && env.type != "HELLO" && env.type != "AUTH_ERROR" && env.type != "AUTH_OK" {
+            if !isSocketAlive || connectionState != .connected {
+                connectWatchdogTask?.cancel()
+                connectWatchdogTask = nil
+                beaconListener?.stop()
+                beaconListener = nil
+                stopBrowser()
+                discoveryProbeTask?.cancel()
+                discoveryProbeTask = nil
+                isSocketAlive = true
+                connectionState = .connected
+                statusDetail = "Ready"
+                errorBanner = nil
+                reconnectAttempt = 0
+                startHeartbeat()
+                startAutoSyncLoop()
+            }
+        }
 
         switch env.type {
         case "AUTH_OK":
@@ -1445,8 +1473,7 @@ final class ActorClient: ObservableObject {
         guard connectionState == .connected,
               isSocketAlive,
               let task = webSocketTask,
-              task.state == .running,
-              Date().timeIntervalSince(lastServerResponseAt) < 12.0 else {
+              task.state == .running else {
             errorBanner = "Not connected to your Actual phone."
             if isBound && !isManualUnpair && connectionState != .reconnecting && connectionState != .connecting {
                 startDiscovery()
@@ -1756,13 +1783,38 @@ final class ActorClient: ObservableObject {
         autoSyncTask?.cancel()
         autoSyncTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    if self.connectionState == .connected {
+                    if self.connectionState == .connected && self.isSocketAlive {
                         self.sendEnvelope(SignalingEnvelope(type: "SYNC_SMS", deviceId: self.deviceId))
                         self.sendEnvelope(SignalingEnvelope(type: "SYNC_CALL_LOG", deviceId: self.deviceId))
                     }
+                }
+            }
+        }
+    }
+
+    private func sendHeartbeatProbe() {
+        guard isSocketAlive, let activeTask = webSocketTask, activeTask.state == .running else { return }
+        sendEnvelope(
+            SignalingEnvelope(
+                type: "HEARTBEAT",
+                deviceId: deviceId,
+                seq: Int64(Date().timeIntervalSince1970),
+                timestamp: Int64(Date().timeIntervalSince1970 * 1000)
+            )
+        ) { [weak self] error in
+            guard let self else { return }
+            Task { @MainActor in
+                guard self.webSocketTask === activeTask else { return }
+                if error != nil {
+                    self.consecutiveHeartbeatFailures += 1
+                    if self.consecutiveHeartbeatFailures >= 2 {
+                        self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
+                    }
+                } else {
+                    self.consecutiveHeartbeatFailures = 0
                 }
             }
         }
@@ -1773,11 +1825,11 @@ final class ActorClient: ObservableObject {
         heartbeatTask = Task {
             var seq: Int64 = 1
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard self.isSocketAlive, let activeTask = self.webSocketTask else { return }
-                    if Date().timeIntervalSince(self.lastServerResponseAt) > 16.0 {
+                    if Date().timeIntervalSince(self.lastServerResponseAt) > 25.0 {
                         self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
                         return
                     }
@@ -1788,10 +1840,17 @@ final class ActorClient: ObservableObject {
                             seq: seq,
                             timestamp: Int64(Date().timeIntervalSince1970 * 1000)
                         )
-                    ) { error in
-                        if error != nil {
-                            Task { @MainActor in
-                                self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
+                    ) { [weak self] error in
+                        guard let self else { return }
+                        Task { @MainActor in
+                            guard self.webSocketTask === activeTask else { return }
+                            if error != nil {
+                                self.consecutiveHeartbeatFailures += 1
+                                if self.consecutiveHeartbeatFailures >= 2 {
+                                    self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
+                                }
+                            } else {
+                                self.consecutiveHeartbeatFailures = 0
                             }
                         }
                     }

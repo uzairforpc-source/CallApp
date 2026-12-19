@@ -130,10 +130,13 @@ class TerminalClient(context: Context) {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (manualDisconnect) return
+                // Never disrupt a live open connection
+                if (wsClient?.isOpen == true) return
                 val status = _state.value.connectionStatus
                 if (status != ConnectionStatus.CONNECTED && status != ConnectionStatus.WRONG_PASSCODE) {
                     scope.launch {
                         delay(700)
+                        if (wsClient?.isOpen == true) return@launch
                         if (prefs.isActorBound()) {
                             autoConnect()
                         } else {
@@ -335,10 +338,12 @@ class TerminalClient(context: Context) {
             }
 
             override fun onMessage(message: String) {
+                if (wsClient !== this) return
                 handleSignaling(ip, port, message)
             }
 
             override fun onClose(code: Int, reason: String?, remote: Boolean) {
+                if (wsClient !== this) return
                 heartbeatJob?.cancel()
                 audioEngine.stop()
                 lastServerMessageMs = 0L
@@ -366,6 +371,17 @@ class TerminalClient(context: Context) {
     private fun handleSignaling(ip: String, port: Int, raw: String) {
         val env = runCatching { TrrnJson.decode(raw) }.getOrNull() ?: return
         lastServerMessageMs = System.currentTimeMillis()
+        if (_state.value.isBound &&
+            _state.value.connectionStatus != ConnectionStatus.CONNECTED &&
+            env.type != "HELLO" && env.type != "AUTH_ERROR" && env.type != "AUTH_OK"
+        ) {
+            _state.value = _state.value.copy(
+                connectionStatus = ConnectionStatus.CONNECTED,
+                statusDetail = "Ready",
+                errorBanner = null,
+                backoffAttempt = 0
+            )
+        }
         when (env.type) {
             "AUTH_OK" -> {
                 val sessionToken = env.sessionToken.orEmpty()
@@ -455,7 +471,7 @@ class TerminalClient(context: Context) {
             return
         }
         val socket = wsClient
-        val isFresh = System.currentTimeMillis() - lastServerMessageMs < 15_000L
+        val isFresh = System.currentTimeMillis() - lastServerMessageMs < 35_000L
         if (manualDisconnect || _state.value.connectionStatus != ConnectionStatus.CONNECTED || socket == null || !socket.isOpen || !isFresh) {
             _state.value = _state.value.copy(errorBanner = "Not connected to your Actual phone.")
             return

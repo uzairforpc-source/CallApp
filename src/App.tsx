@@ -287,8 +287,6 @@ export default function App() {
                   onToggleSpeaker={() => sim.setSpeakerOn(!sim.speakerOn)}
                   aecEnabled={sim.aecEnabled}
                   onToggleAec={sim.setAecEnabled}
-                  remoteHostAddress={sim.remoteHostAddress}
-                  onSaveRemoteHost={sim.saveRemoteHostAddress}
                   recents={sim.recents}
                   contacts={sim.contacts}
                   contactStatusNote={sim.contactStatusNote}
@@ -374,8 +372,6 @@ export default function App() {
                     onToggleSpeaker={() => sim.setSpeakerOn(!sim.speakerOn)}
                     aecEnabled={sim.aecEnabled}
                     onToggleAec={sim.setAecEnabled}
-                    remoteHostAddress={sim.remoteHostAddress}
-                    onSaveRemoteHost={sim.saveRemoteHostAddress}
                     recents={sim.recents}
                     contacts={sim.contacts}
                     contactStatusNote={sim.contactStatusNote}
