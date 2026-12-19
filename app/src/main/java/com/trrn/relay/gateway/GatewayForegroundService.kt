@@ -143,6 +143,8 @@ class GatewayForegroundService : Service() {
     @Volatile private var lastCallEndedAtMs: Long = 0L
 
     private val authenticatedClients = ConcurrentHashMap<WebSocket, String>()
+    private val clientLastSeenMs = ConcurrentHashMap<WebSocket, Long>()
+    private var clientWatchdogJob: Job? = null
     private var lastTerminalUdpAddress: InetSocketAddress? = null
     private val udpSequence = AtomicInteger(0)
 
@@ -534,8 +536,67 @@ class GatewayForegroundService : Service() {
     private fun startWebSocketServer() {
         val server = TrrnWebSocketServer(InetSocketAddress(TrrnConstants.WS_PORT))
         server.isReuseAddr = true
+        server.connectionLostTimeout = 8
         server.start()
         wsServer = server
+        startClientWatchdog()
+    }
+
+    private fun startClientWatchdog() {
+        clientWatchdogJob?.cancel()
+        clientWatchdogJob = serviceScope.launch {
+            while (isActive) {
+                delay(2500L)
+                if (authenticatedClients.isEmpty()) continue
+                val now = System.currentTimeMillis()
+                val liveCall = TelecomStateRegistry.callState.value
+                val inLiveCall = liveCall == CallState.DIALING || liveCall == CallState.RINGING || liveCall == CallState.ACTIVE
+                val maxIdleMs = if (inLiveCall) 12_000L else 22_000L
+                val stale = authenticatedClients.keys.filter { ws ->
+                    val last = clientLastSeenMs[ws] ?: 0L
+                    !ws.isOpen || (now - last > maxIdleMs)
+                }
+                stale.forEach { deadWs ->
+                    appendLog("Actor connection timed out — closing stale socket.")
+                    runCatching { deadWs.close() }
+                    authenticatedClients.remove(deadWs)
+                    clientLastSeenMs.remove(deadWs)
+                }
+                if (stale.isNotEmpty()) {
+                    handleAllClientsLostIfEmpty()
+                }
+            }
+        }
+    }
+
+    private fun handleAllClientsLostIfEmpty() {
+        val anyLeft = authenticatedClients.isNotEmpty()
+        TelecomStateRegistry.isActorConnected = anyLeft
+        _state.value = _state.value.copy(connectedTerminals = authenticatedClients.size)
+        if (anyLeft) return
+
+        val liveCall = TelecomStateRegistry.callState.value
+        val inLiveCall = liveCall == CallState.DIALING || liveCall == CallState.RINGING || liveCall == CallState.ACTIVE
+        disconnectCleanupJob?.cancel()
+        if (inLiveCall) {
+            appendLog("Connection lost mid-call — ending call in 2s unless Actor reconnects...")
+            disconnectCleanupJob = serviceScope.launch {
+                delay(2200L)
+                if (authenticatedClients.isEmpty()) {
+                    val stillLive = TelecomStateRegistry.callState.value
+                    if (stillLive == CallState.DIALING || stillLive == CallState.RINGING || stillLive == CallState.ACTIVE) {
+                        lastCallEndedAtMs = System.currentTimeMillis()
+                        TelecomStateRegistry.hangupActiveCall(this@GatewayForegroundService, force = true)
+                        appendLog("Connection lost — call ended on Actual phone.")
+                    }
+                    audioBridge.stopBridge()
+                    restoreNormalAudioMode()
+                }
+            }
+        } else {
+            audioBridge.stopBridge()
+            restoreNormalAudioMode()
+        }
     }
 
     private fun startUdpRelay() {
@@ -568,34 +629,42 @@ class GatewayForegroundService : Service() {
                 DatagramSocket().use { sock ->
                     sock.broadcast = true
                     while (isActive) {
-                        val ip = resolveLocalIpv4Address()
-                        if (ip != _state.value.localIp && ip != "127.0.0.1") {
-                            _state.value = _state.value.copy(localIp = ip)
+                        val preferredIp = resolveLocalIpv4Address()
+                        if (preferredIp != _state.value.localIp && preferredIp != "127.0.0.1") {
+                            _state.value = _state.value.copy(localIp = preferredIp)
                         }
-                        if (ip != "127.0.0.1") {
-                            val payload = "TRRN|${_state.value.deviceId}|$ip|${TrrnConstants.WS_PORT}"
-                                .toByteArray(Charsets.UTF_8)
-                            val targets = buildSet {
-                                add(InetAddress.getByName("255.255.255.255"))
-                                runCatching {
-                                    NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
-                                        if (!nif.isLoopback && nif.isUp) {
-                                            nif.interfaceAddresses.forEach { ia ->
-                                                ia.broadcast?.let { bcast ->
-                                                    if (bcast is Inet4Address) add(bcast)
-                                                }
-                                            }
-                                        }
+                        // Broadcast each non-cellular interface's OWN IP so the Actor never gets a cellular rmnet IP
+                        val ifaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }.getOrDefault(emptyList())
+                        var sentAny = false
+                        for (nif in ifaces) {
+                            if (nif.isLoopback || !nif.isUp || isCellularInterface(nif.name)) continue
+                            for (ia in nif.interfaceAddresses) {
+                                val addr = ia.address
+                                val ip = addr?.hostAddress ?: continue
+                                if (addr !is Inet4Address || addr.isLoopbackAddress || ip == "127.0.0.1") continue
+                                val payload = "TRRN|${_state.value.deviceId}|$ip|${TrrnConstants.WS_PORT}"
+                                    .toByteArray(Charsets.UTF_8)
+                                val bcast = ia.broadcast as? Inet4Address
+                                if (bcast != null) {
+                                    runCatching {
+                                        sock.send(DatagramPacket(payload, payload.size, bcast, TrrnConstants.UDP_DISCOVERY_PORT))
+                                        sentAny = true
                                     }
                                 }
-                            }
-                            for (dest in targets) {
                                 runCatching {
-                                    sock.send(DatagramPacket(payload, payload.size, dest, TrrnConstants.UDP_DISCOVERY_PORT))
+                                    sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName("255.255.255.255"), TrrnConstants.UDP_DISCOVERY_PORT))
+                                    sentAny = true
                                 }
                             }
                         }
-                        delay(1500L)
+                        if (!sentAny && preferredIp != "127.0.0.1") {
+                            val payload = "TRRN|${_state.value.deviceId}|$preferredIp|${TrrnConstants.WS_PORT}"
+                                .toByteArray(Charsets.UTF_8)
+                            runCatching {
+                                sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName("255.255.255.255"), TrrnConstants.UDP_DISCOVERY_PORT))
+                            }
+                        }
+                        delay(if (authenticatedClients.isEmpty()) 1000L else 4000L)
                     }
                 }
             }
@@ -1006,37 +1075,49 @@ class GatewayForegroundService : Service() {
         broadcastSignaling(buildHostStatusEnvelope())
     }
 
+    private fun isCellularInterface(rawName: String?): Boolean {
+        val name = rawName?.lowercase().orEmpty()
+        return name.startsWith("rmnet") ||
+            name.startsWith("ccmni") ||
+            name.startsWith("pdp") ||
+            name.startsWith("v4-rmnet") ||
+            name.startsWith("seth_w") ||
+            name.startsWith("clat") ||
+            name.startsWith("dummy")
+    }
+
+    private fun interfacePriority(rawName: String?, ip: String): Int {
+        val name = rawName?.lowercase().orEmpty()
+        return when {
+            name.startsWith("wlan") || name.startsWith("swlan") || name.startsWith("ap") || name.startsWith("softap") -> 0
+            ip.startsWith("192.168.") -> 1
+            ip.startsWith("100.") || name.startsWith("tun") || name.startsWith("wg") || name.startsWith("tailscale") -> 2
+            name.startsWith("eth") || name.startsWith("bridge") -> 3
+            ip.startsWith("172.") || ip.startsWith("10.") -> 4
+            else -> 5
+        }
+    }
+
     private fun resolveAllLocalIpv4Addresses(): List<String> {
         return runCatching {
-            val found = linkedSetOf<String>()
+            val ranked = mutableListOf<Pair<Int, String>>()
+            val seen = linkedSetOf<String>()
             NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-                .filter { !it.isLoopback && it.isUp }
+                .filter { !it.isLoopback && it.isUp && !isCellularInterface(it.name) }
                 .forEach { nif ->
                     nif.inetAddresses.toList().forEach { addr ->
-                        if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                            addr.hostAddress?.takeIf { it.isNotBlank() && it != "127.0.0.1" }?.let { found.add(it) }
+                        val ip = addr.hostAddress
+                        if (!addr.isLoopbackAddress && addr is Inet4Address && !ip.isNullOrBlank() && ip != "127.0.0.1" && seen.add(ip)) {
+                            ranked.add(interfacePriority(nif.name, ip) to ip)
                         }
                     }
                 }
-            // Prefer Tailscale/VPN 100.x.x.x addresses first so Actor remembers cross-network address
-            found.sortedBy { ip ->
-                when {
-                    ip.startsWith("100.") -> 0
-                    ip.startsWith("192.168.") -> 1
-                    ip.startsWith("10.") -> 2
-                    else -> 3
-                }
-            }
+            ranked.sortedBy { it.first }.map { it.second }
         }.getOrDefault(emptyList())
     }
 
     private fun resolveLocalIpv4Address(): String {
-        return runCatching {
-            NetworkInterface.getNetworkInterfaces().toList()
-                .flatMap { it.inetAddresses.toList() }
-                .firstOrNull { !it.isLoopbackAddress && it is Inet4Address }
-                ?.hostAddress ?: "127.0.0.1"
-        }.getOrDefault("127.0.0.1")
+        return resolveAllLocalIpv4Addresses().firstOrNull() ?: "127.0.0.1"
     }
 
     private fun broadcastSignaling(envelope: SignalingEnvelope) {
@@ -1156,6 +1237,7 @@ class GatewayForegroundService : Service() {
         ussdTimeoutJob?.cancel()
         discoveryBeaconJob?.cancel()
         disconnectCleanupJob?.cancel()
+        clientWatchdogJob?.cancel()
         simPollJob?.cancel()
         smsSyncJob?.cancel()
         callLogSyncJob?.cancel()
@@ -1193,6 +1275,7 @@ class GatewayForegroundService : Service() {
         }
 
         override fun onMessage(conn: WebSocket, message: String) {
+            clientLastSeenMs[conn] = System.currentTimeMillis()
             val env = runCatching { TrrnJson.decode(message) }.getOrNull() ?: return
             when (env.type) {
                 "AUTH" -> {
@@ -1203,6 +1286,7 @@ class GatewayForegroundService : Service() {
                         disconnectCleanupJob?.cancel()
                         disconnectCleanupJob = null
                         authenticatedClients[conn] = clientId
+                        clientLastSeenMs[conn] = System.currentTimeMillis()
                         TelecomStateRegistry.isActorConnected = true
                         prefs.setGatewayBound(true)
                         bluetoothWakeHelper?.setHotspotBeaconActive(false, "")
@@ -1426,27 +1510,8 @@ class GatewayForegroundService : Service() {
 
         override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
             authenticatedClients.remove(conn)
-            val anyLeft = authenticatedClients.isNotEmpty()
-            TelecomStateRegistry.isActorConnected = anyLeft
-            if (!anyLeft) {
-                val liveCall = TelecomStateRegistry.callState.value
-                val inLiveCall = liveCall == CallState.DIALING || liveCall == CallState.RINGING || liveCall == CallState.ACTIVE
-                disconnectCleanupJob?.cancel()
-                if (inLiveCall) {
-                    // Brief grace period so a fast Wi-Fi reconnect doesn't kill live call audio
-                    disconnectCleanupJob = serviceScope.launch {
-                        delay(1800L)
-                        if (authenticatedClients.isEmpty()) {
-                            audioBridge.stopBridge()
-                            restoreNormalAudioMode()
-                        }
-                    }
-                } else {
-                    audioBridge.stopBridge()
-                    restoreNormalAudioMode()
-                }
-            }
-            _state.value = _state.value.copy(connectedTerminals = authenticatedClients.size)
+            clientLastSeenMs.remove(conn)
+            handleAllClientsLostIfEmpty()
         }
 
         override fun onError(conn: WebSocket?, ex: Exception) {

@@ -210,8 +210,8 @@ object ActualChecklistHelper {
         val prop = """
             id=trrn_relay_gateway
             name=Simple Call System Power Module
-            version=v1.8.0
-            versionCode=13
+            version=v1.8.1
+            versionCode=14
             author=Simple Call
             description=Magisk/KernelSU/APatch priv-app module granting call audio capture/routing, virtual 3.5mm routing, auto-start on boot, and easy in-place APK updates.
         """.trimIndent()
@@ -272,7 +272,7 @@ EOF
             val out = proc.inputStream.bufferedReader().readText()
             val code = proc.waitFor()
             if (code == 0) {
-                true to "System Power Module v1.8.0 installed! Reboot once to activate new permissions."
+                true to "System Power Module v1.8.1 installed! Reboot once to activate new permissions."
             } else {
                 false to "Could not install module: ${out.ifBlank { "Root permission denied" }}"
             }

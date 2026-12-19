@@ -69,10 +69,19 @@ final class ActorClient: ObservableObject {
 
     private let deviceId: String
     private var webSocketTask: URLSessionWebSocketTask?
-    private let urlSession = URLSession(configuration: .default)
+    private let urlSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 12
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
     private var browser: NWBrowser?
     private var beaconListener: UdpBeaconListener?
     private var discoveryProbeTask: Task<Void, Never>?
+    private var connectWatchdogTask: Task<Void, Never>?
+    private var connectStartedAt: Date = Date.distantPast
+    private var failedHostCooldown: [String: Date] = [:]
     private var pathMonitor: NWPathMonitor?
     private var lastPathSignature: String = ""
     private var heartbeatTask: Task<Void, Never>?
@@ -290,6 +299,8 @@ final class ActorClient: ObservableObject {
         beaconListener = nil
         discoveryProbeTask?.cancel()
         discoveryProbeTask = nil
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = nil
         heartbeatTask?.cancel()
         autoSyncTask?.cancel()
         durationTask?.cancel()
@@ -685,41 +696,34 @@ final class ActorClient: ObservableObject {
         if connectionState == .connected && isSocketAlive && webSocketTask?.state == .running {
             return
         }
+        // If a connect attempt started very recently (< 2.8s), let its watchdog finish instead of resetting it
+        if connectionState == .connecting && Date().timeIntervalSince(connectStartedAt) < 2.8 {
+            return
+        }
         isManualUnpair = false
         errorBanner = nil
+        reconnectTask?.cancel()
         if isBound {
             connectionState = .reconnecting
-            statusDetail = "Reconnecting to your Actual phone..."
+            statusDetail = "Finding Actual phone on Wi-Fi..."
         } else {
             connectionState = .searching
             statusDetail = "Looking for your Actual phone on Wi-Fi or Hotspot..."
         }
         discoveredHostIp = defaults.string(forKey: Keys.boundHostIp)
 
-        // 1. Immediately attempt Remote/VPN host or last known saved IP without waiting for scan
-        if connectionState != .connecting {
-            let remote = remoteHostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !remote.isEmpty, isBound, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty {
-                connectWebSocket(address: remote, pin: nil, token: token)
-            } else if isBound,
-                      let savedIp = defaults.string(forKey: Keys.boundHostIp), !savedIp.isEmpty,
-                      let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty {
-                connectWebSocket(address: savedIp, pin: nil, token: token)
-            }
-        }
-
-        // 2. Start instant UDP presence beacon listener (spots Android in < 0.5s even on hotspots)
+        // 1. Start instant UDP presence beacon listener (reads real packet sender IP via recvfrom)
         beaconListener?.stop()
         let listener = UdpBeaconListener(port: ActorConstants.udpDiscoveryPort) { [weak self] foundIp in
             Task { @MainActor in
                 guard let self, !(self.connectionState == .connected && self.isSocketAlive) else { return }
-                self.handleHostFound(foundIp)
+                self.handleHostFound(foundIp, bypassCooldown: true)
             }
         }
         beaconListener = listener
         listener.start()
 
-        // 3. Start Bonjour/mDNS browsing concurrently
+        // 2. Start Bonjour/mDNS browsing concurrently
         stopBrowser()
         let descriptor = NWBrowser.Descriptor.bonjour(type: ActorConstants.mdnsServiceType, domain: "local.")
         let nwBrowser = NWBrowser(for: descriptor, using: NWParameters.tcp)
@@ -741,10 +745,20 @@ final class ActorClient: ObservableObject {
         }
         nwBrowser.start(queue: .main)
 
-        // 4. Fallback subnet probe if neither beacon nor Bonjour responds immediately
+        // 3. Immediately probe saved/remote URLs first, then known IPs & local Wi-Fi subnet in parallel
         discoveryProbeTask?.cancel()
         discoveryProbeTask = Task { [weak self] in
-            await self?.probeCommonHostAddresses()
+            guard let self else { return }
+            let remote = await MainActor.run { self.remoteHostAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if !remote.isEmpty && (remote.hasPrefix("ws://") || remote.hasPrefix("wss://")) {
+                await MainActor.run {
+                    if self.isBound, let token = self.defaults.string(forKey: Keys.boundToken), !token.isEmpty {
+                        self.handleHostFound(remote)
+                    }
+                }
+                return
+            }
+            await self.probeCommonHostAddresses()
         }
     }
 
@@ -801,11 +815,30 @@ final class ActorClient: ObservableObject {
         }
 
         let unique = Array(NSOrderedSet(array: candidates).compactMap { $0 as? String })
+        let localPrefix = Self.getLocalWiFiAddress().flatMap { addr -> String? in
+            let parts = addr.split(separator: ".")
+            return parts.count == 4 ? "\(parts[0]).\(parts[1]).\(parts[2])." : nil
+        }
+        // Sort priority: fast-check saved/same-subnet IPs first, never block behind stale unreachable IPs
+        let priorityCandidates = unique.sorted { a, b in
+            func rank(_ ip: String) -> Int {
+                if ip == defaults.string(forKey: Keys.boundHostIp) { return 0 }
+                if let lp = localPrefix, ip.hasPrefix(lp) { return 1 }
+                if knownHostAddresses.contains(ip) { return 2 }
+                return 3
+            }
+            return rank(a) < rank(b)
+        }
+
         await withTaskGroup(of: String?.self) { group in
             var index = 0
-            let batchSize = 24
-            while index < unique.count {
-                let slice = unique[index..<min(index + batchSize, unique.count)]
+            let batchSize = 40
+            while index < priorityCandidates.count && !Task.isCancelled {
+                if await MainActor.run(body: { self.connectionState == .connected && self.isSocketAlive }) {
+                    group.cancelAll()
+                    return
+                }
+                let slice = priorityCandidates[index..<min(index + batchSize, priorityCandidates.count)]
                 index += batchSize
                 for ip in slice {
                     group.addTask {
@@ -816,7 +849,7 @@ final class ActorClient: ObservableObject {
                 for await found in group {
                     if let found {
                         await MainActor.run {
-                            self.handleHostFound(found)
+                            self.handleHostFound(found, bypassCooldown: true)
                         }
                         group.cancelAll()
                         return
@@ -825,15 +858,36 @@ final class ActorClient: ObservableObject {
             }
         }
 
-        if connectionState != .connected && !isBound && discoveredHostIp == nil {
-            connectionState = .disconnected
-            statusDetail = "Actual phone not found yet. Share Wi-Fi/Hotspot or set a Remote/VPN host in Settings."
+        guard !Task.isCancelled else { return }
+        let stillDisconnected = !(connectionState == .connected && isSocketAlive) && connectionState != .connecting
+        if stillDisconnected {
+            if isBound && !isManualUnpair {
+                // Keep retrying automatically every 2.0s until both phones are connected
+                connectionState = .reconnecting
+                statusDetail = "Waiting for Actual phone on same Wi-Fi/Hotspot..."
+                reconnectTask?.cancel()
+                reconnectTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self, self.isBound, !self.isManualUnpair, !(self.connectionState == .connected && self.isSocketAlive) else { return }
+                        self.startDiscovery()
+                    }
+                }
+            } else if discoveredHostIp == nil {
+                connectionState = .disconnected
+                statusDetail = "Actual phone not found yet. Share Wi-Fi/Hotspot or set a Remote/VPN host in Settings."
+            }
         }
     }
 
-    private func handleHostFound(_ ip: String) {
+    private func handleHostFound(_ ip: String, bypassCooldown: Bool = false) {
         if connectionState == .connected && isSocketAlive { return }
-        if connectionState == .connecting && activeHostAddress == ip { return }
+        // Don't kill an active connect handshake started less than 2.8s ago
+        if connectionState == .connecting && Date().timeIntervalSince(connectStartedAt) < 2.8 { return }
+        if !bypassCooldown, let failedAt = failedHostCooldown[ip], Date().timeIntervalSince(failedAt) < 2.5 {
+            return
+        }
         discoveredHostIp = ip
         manualHostIp = ip
 
@@ -881,6 +935,7 @@ final class ActorClient: ObservableObject {
         closeSocketOnly()
         pendingPasscode = pin
         activeHostAddress = address
+        connectStartedAt = Date()
         connectionState = .connecting
         statusDetail = "Connecting to Actual phone..."
 
@@ -900,6 +955,18 @@ final class ActorClient: ObservableObject {
         let task = urlSession.webSocketTask(with: url)
         self.webSocketTask = task
         task.resume()
+
+        // Hard 3.2s handshake watchdog so the UI NEVER hangs on "Connecting to Actual phone..."
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.webSocketTask === task, !(self.connectionState == .connected && self.isSocketAlive) else { return }
+                self.failedHostCooldown[address] = Date()
+                self.handleSocketClosed(hostAddress: address, task: task)
+            }
+        }
 
         sendEnvelope(
             SignalingEnvelope(
@@ -935,6 +1002,7 @@ final class ActorClient: ObservableObject {
                     }
                     self.receiveLoop(task: task, hostAddress: hostAddress)
                 case .failure:
+                    self.failedHostCooldown[hostAddress] = Date()
                     self.handleSocketClosed(hostAddress: hostAddress, task: task)
                 }
             }
@@ -950,12 +1018,15 @@ final class ActorClient: ObservableObject {
 
         switch env.type {
         case "AUTH_OK":
-            // Stop concurrent discovery sources immediately once authenticated
+            // Stop concurrent discovery & connect watchdog immediately once authenticated
+            connectWatchdogTask?.cancel()
+            connectWatchdogTask = nil
             beaconListener?.stop()
             beaconListener = nil
             stopBrowser()
             discoveryProbeTask?.cancel()
             discoveryProbeTask = nil
+            failedHostCooldown.removeAll()
 
             let token = env.sessionToken ?? ""
             activeSessionToken = token
@@ -1274,6 +1345,8 @@ final class ActorClient: ObservableObject {
             return
         }
         isSocketAlive = false
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = nil
         lastServerResponseAt = .distantPast
         activeAudioBridgePort = nil
         heartbeatTask?.cancel()
@@ -1285,6 +1358,9 @@ final class ActorClient: ObservableObject {
         activeAudioBridgePort = nil
         callKit.reportCallEnded(reason: .failed)
         if callState != .idle {
+            // Queue HANGUP on reconnect too so Android cuts the call even if Actor reconnects within grace period
+            pendingHangupOnReconnect = true
+            pendingHangupRequestId = activeRequestId
             if !activeNumber.isEmpty {
                 recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec, callType: callDirection == "in" ? "missed" : "outgoing")
             }
@@ -1295,7 +1371,7 @@ final class ActorClient: ObservableObject {
             activeRequestId = nil
             activeNumber = ""
             triggerDialCooldown()
-            errorBanner = "Connection lost — call ended safely on this phone."
+            errorBanner = "Connection lost — ending call on both phones."
         }
         if isBound && keepAliveWhileLocked {
             BackgroundKeepAlive.shared.resumeAfterCall()
@@ -1320,19 +1396,19 @@ final class ActorClient: ObservableObject {
         connectionState = .reconnecting
         statusDetail = "Reconnecting to Actual phone..."
         reconnectAttempt += 1
-        let backoffs: [Double] = [0.4, 0.8, 1.5, 2.5, 4.0]
+        let backoffs: [Double] = [0.3, 0.7, 1.2, 2.0, 3.0]
         let delaySec = backoffs[min(max(0, reconnectAttempt - 1), backoffs.count - 1)]
         reconnectTask?.cancel()
         reconnectTask = Task {
             try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if self.isBound && !self.isManualUnpair {
-                    if self.reconnectAttempt % 2 == 0 {
-                        // Every other attempt, rediscover across LAN/Bonjour/VPN in case IP changed
-                        self.startDiscovery()
-                    } else {
+                if self.isBound && !self.isManualUnpair && !(self.connectionState == .connected && self.isSocketAlive) {
+                    // Rediscover across UDP beacon + Bonjour + fast subnet scan whenever a socket fails
+                    if self.reconnectAttempt == 1 && !hostAddress.isEmpty && self.failedHostCooldown[hostAddress] == nil {
                         self.connectWebSocket(address: hostAddress, pin: nil, token: token)
+                    } else {
+                        self.startDiscovery()
                     }
                 }
             }
@@ -1746,6 +1822,8 @@ final class ActorClient: ObservableObject {
 
     private func closeSocketOnly() {
         isSocketAlive = false
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = nil
         heartbeatTask?.cancel()
         autoSyncTask?.cancel()
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
@@ -1919,11 +1997,25 @@ final class UdpBeaconListener {
         guard sockFd >= 0 else { return }
         var buffer = [UInt8](repeating: 0, count: 256)
         while true {
-            let count = Darwin.recv(sockFd, &buffer, buffer.count, 0)
+            var senderAddr = sockaddr_in()
+            var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let count = withUnsafeMutablePointer(to: &senderAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.recvfrom(sockFd, &buffer, buffer.count, 0, sockPtr, &senderLen)
+                }
+            }
             if count <= 0 { break }
             let data = Data(buffer.prefix(count))
             guard let text = String(data: data, encoding: .utf8),
                   text.hasPrefix("TRRN|") else { continue }
+            // Prefer the actual UDP packet sender IP (guaranteed reachable on this Wi-Fi/Hotspot!)
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var sinAddr = senderAddr.sin_addr
+            let senderIp = inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) } ?? ""
+            if !senderIp.isEmpty && senderIp != "0.0.0.0" && senderIp != "127.0.0.1" {
+                onHostDiscovered(senderIp)
+                continue
+            }
             let parts = text.split(separator: "|").map(String.init)
             if parts.count >= 3 {
                 let ip = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
