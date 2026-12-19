@@ -56,6 +56,9 @@ class MainActivity : ComponentActivity() {
                         if (role == AppRole.GATEWAY) {
                             add(Manifest.permission.READ_PHONE_STATE)
                             add(Manifest.permission.CALL_PHONE)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                add(Manifest.permission.ANSWER_PHONE_CALLS)
+                            }
                             add(Manifest.permission.RECEIVE_SMS)
                             add(Manifest.permission.READ_SMS)
                             add(Manifest.permission.SEND_SMS)

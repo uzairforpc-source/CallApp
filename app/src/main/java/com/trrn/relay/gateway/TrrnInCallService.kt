@@ -40,25 +40,40 @@ object TelecomStateRegistry {
     private var lastHangupMs: Long = 0L
 
     @Volatile
+    private var pendingHangupBeforeAttach: Boolean = false
+
+    @Volatile
     private var callbackRef: Call.Callback? = null
+
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private fun runOnMain(block: () -> Unit) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
 
     fun setServiceRef(service: TrrnInCallService?) {
         activeService = service
     }
 
     fun setMuted(muted: Boolean) {
-        runCatching { activeService?.setMuted(muted) }
+        runOnMain { runCatching { activeService?.setMuted(muted) } }
     }
 
     @Suppress("DEPRECATION")
     fun setSpeaker(enabled: Boolean) {
-        runCatching {
-            val route = if (enabled) {
-                android.telecom.CallAudioState.ROUTE_SPEAKER
-            } else {
-                android.telecom.CallAudioState.ROUTE_EARPIECE
+        runOnMain {
+            runCatching {
+                val route = if (enabled) {
+                    android.telecom.CallAudioState.ROUTE_SPEAKER
+                } else {
+                    android.telecom.CallAudioState.ROUTE_EARPIECE
+                }
+                activeService?.setAudioRoute(route)
             }
-            activeService?.setAudioRoute(route)
         }
     }
 
@@ -81,6 +96,25 @@ object TelecomStateRegistry {
             _activeRequestId.value = java.util.UUID.randomUUID().toString()
         }
         lastCallStartMs = System.currentTimeMillis()
+
+        // If Actor sent HANGUP while Telecom was still spinning up this outgoing call, kill it immediately
+        if (pendingHangupBeforeAttach && System.currentTimeMillis() - lastHangupMs < 5000L) {
+            pendingHangupBeforeAttach = false
+            runOnMain {
+                runCatching {
+                    if (state == Call.STATE_RINGING) {
+                        call.reject(false, null)
+                    } else {
+                        call.disconnect()
+                    }
+                }
+            }
+            _callState.value = CallState.ENDED
+            _activeRequestId.value = null
+            return
+        }
+        pendingHangupBeforeAttach = false
+
         updateFromAndroidState(state)
 
         // When Actor is connected, NEVER wake the screen or open a call UI on this phone.
@@ -114,6 +148,7 @@ object TelecomStateRegistry {
             callbackRef?.let { cb -> runCatching { call.unregisterCallback(cb) } }
             callbackRef = null
             activeCall = null
+            pendingHangupBeforeAttach = false
             _callState.value = CallState.ENDED
             _activeRequestId.value = null
         }
@@ -121,29 +156,46 @@ object TelecomStateRegistry {
 
     @SuppressLint("MissingPermission")
     fun answerIncomingCall() {
-        runCatching {
-            activeCall?.answer(android.telecom.VideoProfile.STATE_AUDIO_ONLY)
+        runOnMain {
+            val target = activeCall ?: activeService?.calls?.firstOrNull { it.details?.state == Call.STATE_RINGING }
+            runCatching {
+                target?.answer(android.telecom.VideoProfile.STATE_AUDIO_ONLY)
+            }
         }
     }
 
     @SuppressLint("MissingPermission")
     fun rejectIncomingCall(context: Context? = null) {
-        val rejected = runCatching {
-            val call = activeCall
-            if (call != null) {
-                call.reject(false, null)
-                activeCall = null
-                true
-            } else {
-                false
+        lastHangupMs = System.currentTimeMillis()
+        pendingHangupBeforeAttach = true
+        runOnMain {
+            var acted = false
+            val allCalls = buildList {
+                activeCall?.let { add(it) }
+                activeService?.calls?.forEach { if (!contains(it)) add(it) }
             }
-        }.getOrDefault(false)
+            for (call in allCalls) {
+                val ok = runCatching {
+                    if (call.details?.state == Call.STATE_RINGING) {
+                        call.reject(false, null)
+                    } else {
+                        call.disconnect()
+                    }
+                    true
+                }.getOrDefault(false)
+                if (ok) acted = true
+            }
 
-        if (!rejected && context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            runCatching {
-                val tm = context.getSystemService(TelecomManager::class.java)
-                @Suppress("DEPRECATION")
-                tm?.endCall()
+            if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    val tm = context.getSystemService(TelecomManager::class.java)
+                    @Suppress("DEPRECATION")
+                    tm?.endCall()
+                }
+            }
+
+            if (context != null && !acted) {
+                scheduleRootEndCallIfStillInCall(context)
             }
         }
         _callState.value = CallState.ENDED
@@ -154,36 +206,84 @@ object TelecomStateRegistry {
     fun hangupActiveCall(context: Context? = null, force: Boolean = false) {
         val now = System.currentTimeMillis()
         // Prevent duplicate accidental hangup / butt-dial bounce
-        if (!force && now - lastHangupMs < 600L) return
+        if (!force && now - lastHangupMs < 400L) return
         lastHangupMs = now
+        pendingHangupBeforeAttach = true
 
-        val disconnectedViaInCall = runCatching {
-            val call = activeCall
-            if (call != null) {
-                if (call.details?.state == Call.STATE_RINGING) {
-                    call.reject(false, null)
-                } else {
-                    call.disconnect()
-                }
-                activeCall = null
-                true
-            } else {
-                false
+        runOnMain {
+            var anyDisconnected = false
+            val allCalls = buildList {
+                activeCall?.let { add(it) }
+                activeService?.calls?.forEach { if (!contains(it)) add(it) }
             }
-        }.getOrDefault(false)
+            for (call in allCalls) {
+                val ok = runCatching {
+                    if (call.details?.state == Call.STATE_RINGING) {
+                        call.reject(false, null)
+                    } else {
+                        call.disconnect()
+                    }
+                    true
+                }.getOrDefault(false)
+                if (ok) anyDisconnected = true
+            }
 
-        if (!disconnectedViaInCall && context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            runCatching {
-                val tm = context.getSystemService(TelecomManager::class.java)
-                @Suppress("DEPRECATION")
-                tm?.endCall()
+            // Always try TelecomManager.endCall() as a backup in case InCallService didn't own the call yet
+            if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    val tm = context.getSystemService(TelecomManager::class.java)
+                    if (!anyDisconnected || tm?.isInCall == true) {
+                        @Suppress("DEPRECATION")
+                        tm?.endCall()
+                    }
+                }
+            }
+
+            if (context != null) {
+                scheduleRootEndCallIfStillInCall(context)
             }
         }
+
         _callState.value = CallState.ENDED
         _activeRequestId.value = null
     }
 
+    @SuppressLint("MissingPermission")
+    private fun scheduleRootEndCallIfStillInCall(context: Context) {
+        val hangupTs = lastHangupMs
+        mainHandler.postDelayed({
+            if (lastHangupMs != hangupTs || !pendingHangupBeforeAttach) return@postDelayed
+            runCatching {
+                val tm = context.getSystemService(TelecomManager::class.java)
+                val stillInCall = (tm?.isInCall == true) ||
+                    (activeService?.calls?.any {
+                        val s = it.details?.state
+                        s != Call.STATE_DISCONNECTED && s != Call.STATE_DISCONNECTING
+                    } == true)
+                if (stillInCall) {
+                    activeService?.calls?.forEach { call ->
+                        runCatching {
+                            if (call.details?.state == Call.STATE_RINGING) call.reject(false, null) else call.disconnect()
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        runCatching {
+                            @Suppress("DEPRECATION")
+                            tm?.endCall()
+                        }
+                    }
+                    Thread {
+                        runCatching {
+                            ProcessBuilder("su", "-c", "input keyevent 6").start().waitFor()
+                        }
+                    }.start()
+                }
+            }
+        }, 650L)
+    }
+
     fun prepareOutgoingCall(number: String, requestId: String?) {
+        pendingHangupBeforeAttach = false
         _activeNumber.value = number
         _callDirection.value = "out"
         _activeRequestId.value = requestId

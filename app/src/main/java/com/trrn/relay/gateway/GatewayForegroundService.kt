@@ -978,6 +978,22 @@ class GatewayForegroundService : Service() {
                             )
                         )
                         conn.send(TrrnJson.encode(buildHostStatusEnvelope()))
+                        val liveState = TelecomStateRegistry.callState.value
+                        if (liveState == CallState.DIALING || liveState == CallState.RINGING || liveState == CallState.ACTIVE) {
+                            conn.send(
+                                TrrnJson.encode(
+                                    SignalingEnvelope(
+                                        type = "CALL_STATE",
+                                        state = liveState.name,
+                                        number = TelecomStateRegistry.activeNumber.value.orEmpty(),
+                                        simSlot = _state.value.activeSimSlot,
+                                        direction = TelecomStateRegistry.callDirection.value,
+                                        requestId = TelecomStateRegistry.activeRequestId.value,
+                                        timestamp = System.currentTimeMillis()
+                                    )
+                                )
+                            )
+                        }
                         startBluetoothWake()
                         serviceScope.launch {
                             val contacts = ContactsSmsHelper.readContacts(this@GatewayForegroundService)
@@ -1042,12 +1058,34 @@ class GatewayForegroundService : Service() {
                     cancelIncomingAckAndFallbackRing()
                     lastCallEndedAtMs = System.currentTimeMillis()
                     TelecomStateRegistry.rejectIncomingCall(this@GatewayForegroundService)
+                    broadcastSignaling(
+                        SignalingEnvelope(
+                            type = "CALL_STATE",
+                            state = CallState.ENDED.name,
+                            number = TelecomStateRegistry.activeNumber.value.orEmpty(),
+                            simSlot = _state.value.activeSimSlot,
+                            direction = TelecomStateRegistry.callDirection.value,
+                            requestId = env.requestId,
+                            timestamp = System.currentTimeMillis()
+                        )
+                    )
                     appendLog("Incoming call declined from Actor phone.")
                 }
                 "HANGUP" -> {
                     if (!authenticatedClients.containsKey(conn)) return
                     lastCallEndedAtMs = System.currentTimeMillis()
                     TelecomStateRegistry.hangupActiveCall(this@GatewayForegroundService, force = true)
+                    broadcastSignaling(
+                        SignalingEnvelope(
+                            type = "CALL_STATE",
+                            state = CallState.ENDED.name,
+                            number = TelecomStateRegistry.activeNumber.value.orEmpty(),
+                            simSlot = _state.value.activeSimSlot,
+                            direction = TelecomStateRegistry.callDirection.value,
+                            requestId = env.requestId,
+                            timestamp = System.currentTimeMillis()
+                        )
+                    )
                     appendLog("Call ended from Actor phone.")
                 }
                 "SYNC_CONTACTS" -> {

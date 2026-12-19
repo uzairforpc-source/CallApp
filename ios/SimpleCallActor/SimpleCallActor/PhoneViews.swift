@@ -594,7 +594,7 @@ struct IosInCallScreen: View {
             Spacer()
 
             Button {
-                client.hangupCall()
+                client.hangupCall(bypassDebounce: true)
             } label: {
                 Image(systemName: "phone.down.fill")
                     .font(.system(size: 32))
@@ -1210,7 +1210,7 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.5.1")
+                    LabeledContent("Version", value: "1.5.2")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

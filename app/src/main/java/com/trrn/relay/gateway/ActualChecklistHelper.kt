@@ -120,6 +120,9 @@ object ActualChecklistHelper {
             Manifest.permission.RECORD_AUDIO,
             Manifest.permission.RECEIVE_SMS
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            required.add(Manifest.permission.ANSWER_PHONE_CALLS)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             required.add(Manifest.permission.POST_NOTIFICATIONS)
         }

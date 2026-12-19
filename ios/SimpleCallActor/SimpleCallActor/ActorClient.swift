@@ -70,6 +70,9 @@ final class ActorClient: ObservableObject {
     private var cancelledUssdRequestIds: Set<String> = []
     private var ussdTimeoutTask: Task<Void, Never>?
     private var dialCooldownTask: Task<Void, Never>?
+    private var hangupRetryTask: Task<Void, Never>?
+    private var pendingHangupOnReconnect: Bool = false
+    private var pendingHangupRequestId: String?
     private var callStartedAt: Date = Date.distantPast
     private var lastHangupAt: Date = Date.distantPast
     private var lastCallEndedAt: Date = Date.distantPast
@@ -756,6 +759,12 @@ final class ActorClient: ObservableObject {
                 bluetoothWake.start()
             }
             BackgroundKeepAlive.shared.setEnabled(keepAliveWhileLocked)
+            if pendingHangupOnReconnect {
+                let reqId = pendingHangupRequestId
+                sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: deviceId, requestId: reqId, reason: "delayed_hangup"))
+                pendingHangupOnReconnect = false
+                pendingHangupRequestId = nil
+            }
             // Automatically sync all contacts, SMS history, and call log on connect
             syncAllDataSilently()
 
@@ -846,6 +855,10 @@ final class ActorClient: ObservableObject {
                 }
                 startCallTimer()
             } else if nextState == .idle || nextState == .ended || nextState == .failed {
+                hangupRetryTask?.cancel()
+                hangupRetryTask = nil
+                pendingHangupOnReconnect = false
+                pendingHangupRequestId = nil
                 NotificationHelper.shared.stopRingtone()
                 NotificationHelper.shared.clearIncomingCallNotification()
                 callKit.reportCallEnded(reason: nextState == .failed ? .failed : .remoteEnded)
@@ -1215,12 +1228,13 @@ final class ActorClient: ObservableObject {
 
     func rejectIncomingCall(fromCallKit: Bool = false) {
         guard callState != .idle else { return }
+        let reqId = activeRequestId
         NotificationHelper.shared.stopRingtone()
         NotificationHelper.shared.clearIncomingCallNotification()
         if !fromCallKit && callKit.hasActiveCall {
             callKit.requestEndCallFromApp()
         }
-        sendEnvelope(SignalingEnvelope(type: "REJECT", deviceId: deviceId, requestId: activeRequestId, reason: "user_declined"))
+        sendReliableEndEnvelope(type: "REJECT", requestId: reqId, reason: "user_declined")
         if !activeNumber.isEmpty {
             recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: 0, callType: "rejected")
         }
@@ -1243,18 +1257,19 @@ final class ActorClient: ObservableObject {
     func hangupCall(bypassDebounce: Bool = false, fromCallKit: Bool = false) {
         guard callState != .idle else { return }
         let now = Date()
-        // Prevent accidental butt-dial / double-tap bounce right after connect
-        if !bypassDebounce && (now.timeIntervalSince(callStartedAt) < 0.4 || now.timeIntervalSince(lastHangupAt) < 0.6) {
+        // Only debounce rapid duplicate taps (never block cancelling a call right after dialing)
+        if !bypassDebounce && now.timeIntervalSince(lastHangupAt) < 0.35 {
             return
         }
         lastHangupAt = now
+        let reqId = activeRequestId
 
         NotificationHelper.shared.stopRingtone()
         NotificationHelper.shared.clearIncomingCallNotification()
         if !fromCallKit && callKit.hasActiveCall {
             callKit.requestEndCallFromApp()
         }
-        sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: deviceId, requestId: activeRequestId, reason: "user_hangup"))
+        sendReliableEndEnvelope(type: "HANGUP", requestId: reqId, reason: "user_hangup")
         if !activeNumber.isEmpty {
             recordRecent(number: activeNumber, simSlot: selectedSimSlot, duration: callDurationSec, callType: callDirection == "in" ? "incoming" : "outgoing")
         }
@@ -1274,6 +1289,39 @@ final class ActorClient: ObservableObject {
         }
     }
 
+    private func sendReliableEndEnvelope(type: String, requestId: String?, reason: String) {
+        let env = SignalingEnvelope(type: type, deviceId: deviceId, requestId: requestId, reason: reason)
+        if connectionState != .connected || webSocketTask == nil {
+            pendingHangupOnReconnect = true
+            pendingHangupRequestId = requestId
+            if isBound && !isManualUnpair {
+                startDiscovery()
+            }
+            return
+        }
+        pendingHangupOnReconnect = true
+        pendingHangupRequestId = requestId
+        sendEnvelope(env) { [weak self] error in
+            if error != nil {
+                Task { @MainActor in
+                    self?.pendingHangupOnReconnect = true
+                    self?.pendingHangupRequestId = requestId
+                }
+            }
+        }
+        hangupRetryTask?.cancel()
+        hangupRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 850_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.pendingHangupOnReconnect else { return }
+                if self.connectionState == .connected {
+                    self.sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: self.deviceId, requestId: requestId, reason: "hangup_retry"))
+                }
+            }
+        }
+    }
+
     func unpairPhones() {
         isManualUnpair = true
         bluetoothWake.stop()
@@ -1290,13 +1338,16 @@ final class ActorClient: ObservableObject {
         startDiscovery()
     }
 
-    private func sendEnvelope(_ envelope: SignalingEnvelope) {
+    private func sendEnvelope(_ envelope: SignalingEnvelope, completion: ((Error?) -> Void)? = nil) {
         guard let task = webSocketTask,
               let data = try? JSONEncoder().encode(envelope),
               let json = String(data: data, encoding: .utf8) else {
+            completion?(NSError(domain: "SimpleCall", code: -1))
             return
         }
-        task.send(.string(json)) { _ in }
+        task.send(.string(json)) { error in
+            completion?(error)
+        }
     }
 
     private func startAutoSyncLoop() {
