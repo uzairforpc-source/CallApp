@@ -88,6 +88,7 @@ class TerminalClient(context: Context) {
     private var callTimerJob: Job? = null
     private var manualDisconnect = false
     private var heartbeatSeq = 0L
+    @Volatile private var lastServerMessageMs = 0L
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -340,6 +341,17 @@ class TerminalClient(context: Context) {
             override fun onClose(code: Int, reason: String?, remote: Boolean) {
                 heartbeatJob?.cancel()
                 audioEngine.stop()
+                lastServerMessageMs = 0L
+                if (_state.value.callState != CallState.IDLE) {
+                    stopCallTimerAndRecord(_state.value.activeNumber, CallState.FAILED)
+                    _state.value = _state.value.copy(
+                        callState = CallState.IDLE,
+                        callDurationSec = 0,
+                        muted = false,
+                        speakerOn = false,
+                        errorBanner = "Connection lost — call screen closed."
+                    )
+                }
                 if (!manualDisconnect && _state.value.connectionStatus != ConnectionStatus.WRONG_PASSCODE) {
                     scheduleReconnect(ip, port)
                 }
@@ -353,6 +365,7 @@ class TerminalClient(context: Context) {
 
     private fun handleSignaling(ip: String, port: Int, raw: String) {
         val env = runCatching { TrrnJson.decode(raw) }.getOrNull() ?: return
+        lastServerMessageMs = System.currentTimeMillis()
         when (env.type) {
             "AUTH_OK" -> {
                 val sessionToken = env.sessionToken.orEmpty()
@@ -395,6 +408,11 @@ class TerminalClient(context: Context) {
             "CALL_STATE" -> {
                 val parsed = runCatching { CallState.valueOf(env.state.orEmpty()) }.getOrDefault(CallState.IDLE)
                 val number = env.number ?: _state.value.activeNumber
+                if (_state.value.connectionStatus != ConnectionStatus.CONNECTED &&
+                    (parsed == CallState.DIALING || parsed == CallState.RINGING || parsed == CallState.ACTIVE)
+                ) {
+                    return
+                }
                 if (parsed == CallState.ACTIVE) {
                     _state.value = _state.value.copy(callState = parsed, activeNumber = number)
                     startCallTimer()
@@ -437,27 +455,35 @@ class TerminalClient(context: Context) {
             return
         }
         val socket = wsClient
-        if (socket == null || !socket.isOpen) {
-            _state.value = _state.value.copy(errorBanner = "Waiting for connection to your Actual phone.")
+        val isFresh = System.currentTimeMillis() - lastServerMessageMs < 15_000L
+        if (manualDisconnect || _state.value.connectionStatus != ConnectionStatus.CONNECTED || socket == null || !socket.isOpen || !isFresh) {
+            _state.value = _state.value.copy(errorBanner = "Not connected to your Actual phone.")
             return
         }
         val simSlot = _state.value.selectedSimSlot
+        val sent = runCatching {
+            socket.send(
+                TrrnJson.encode(
+                    SignalingEnvelope(
+                        type = "DIAL",
+                        deviceId = prefs.getDeviceId(),
+                        number = cleaned,
+                        simSlot = simSlot,
+                        requestId = UUID.randomUUID().toString().take(8)
+                    )
+                )
+            )
+            true
+        }.getOrDefault(false)
+        if (!sent) {
+            _state.value = _state.value.copy(errorBanner = "Connection lost — call not started.")
+            return
+        }
         _state.value = _state.value.copy(
             activeNumber = cleaned,
             callState = CallState.DIALING,
             callDurationSec = 0,
             errorBanner = null
-        )
-        socket.send(
-            TrrnJson.encode(
-                SignalingEnvelope(
-                    type = "DIAL",
-                    deviceId = prefs.getDeviceId(),
-                    number = cleaned,
-                    simSlot = simSlot,
-                    requestId = UUID.randomUUID().toString().take(8)
-                )
-            )
         )
     }
 

@@ -1,6 +1,6 @@
 id=trrn_relay_gateway
-name=Simple Call Audio Helper
-version=v1.2.0
-versionCode=3
+name=Simple Call System Power Module
+version=v1.7.0
+versionCode=12
 author=Simple Call
-description=Installs Simple Call (com.trrn.relay) as a privileged system app with call audio capture, routing, phone/SMS, and background keep-alive permissions for Actual Phone mode.
+description=Magisk/KernelSU/APatch systemless priv-app module granting Simple Call privileged call audio capture/routing, virtual 3.5mm headphone routing, default dialer, auto-start on boot, and easy in-place APK updates without uninstall/reboot.

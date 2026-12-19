@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -22,6 +24,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -91,7 +94,11 @@ fun GatewayDashboardScreen(
     onResetPairing: () -> Unit,
     onHangupCall: () -> Unit,
     onSwitchRole: () -> Unit,
-    onDismissUssd: () -> Unit = {}
+    onDismissUssd: () -> Unit = {},
+    onToggleMuteHardware: (Boolean) -> Unit = {},
+    onToggleVirtualHeadphone: (Boolean) -> Unit = {},
+    onInstallApkUpdate: () -> Unit = {},
+    onUpgradeModule: () -> Unit = {}
 ) {
     var showSettings by remember { mutableStateOf(false) }
 
@@ -113,10 +120,97 @@ fun GatewayDashboardScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
                     .padding(innerPadding)
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                OutlinedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Call Audio & Virtual 3.5mm Plug", fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Text("Mute Actual Phone & Mic", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "Zeroes earpiece/speaker volume and disables the Android mic during relayed calls (including pre-call carrier voice/ads).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF475569)
+                                )
+                            }
+                            Switch(
+                                checked = state.muteActualHardware,
+                                onCheckedChange = onToggleMuteHardware
+                            )
+                        }
+                        HorizontalDivider(color = Color(0xFFF1F5F9))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Text("Simulate 3.5mm Headphone Plug", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "Engages a virtual wired headphone route (no mic) when calls start and unplugs it automatically when calls end.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF475569)
+                                )
+                            }
+                            Switch(
+                                checked = state.virtualHeadphoneEnabled,
+                                onCheckedChange = onToggleVirtualHeadphone
+                            )
+                        }
+                        Text(
+                            text = "Audio route: ${state.audioRouteNote}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF0F766E)
+                        )
+                    }
+                }
+
+                OutlinedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Easy App Update (Root)", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Pick a downloaded Simple Call APK to update in-place via root — no uninstall or reboot needed once builds share the same signing key.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF475569)
+                        )
+                        Button(
+                            onClick = {
+                                onInstallApkUpdate()
+                                showSettings = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF15803D))
+                        ) {
+                            Text("Install Updated APK")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onUpgradeModule()
+                                showSettings = false
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Upgrade System Power Module (v1.7.0)")
+                        }
+                    }
+                }
+
                 OutlinedCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),

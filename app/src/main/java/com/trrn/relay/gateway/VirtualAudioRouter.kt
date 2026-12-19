@@ -1,0 +1,377 @@
+package com.trrn.relay.gateway
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioManager
+import android.os.Build
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Keeps the Actual Android phone completely silent during relayed calls (including
+ * pre-call carrier early media, operator voice replies, ads, and ringback tones):
+ * 1. Mutes physical Android microphone and zeroes STREAM_VOICE_CALL synchronously.
+ * 2. Optionally simulates a wired 3.5mm headphone plug (DEVICE_OUT_WIRED_HEADPHONE = 0x8)
+ *    via AudioSystem.setDeviceConnectionState (when granted MODIFY_AUDIO_ROUTING) so
+ *    Telecom and the audio HAL divert output away from the earpiece and speaker.
+ * 3. Runs a serialized root watchdog every 350ms while a call is DIALING/RINGING/ACTIVE
+ *    so the ROM cannot re-raise earpiece volume or unmute the mic when early media starts.
+ * 4. Cleanly snapshots & restores every changed setting and unplugs the virtual jack
+ *    when the call ends or Actor disconnects.
+ */
+class VirtualAudioRouter(
+    private val context: Context,
+    private val onDiagnostic: (String) -> Unit
+) {
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val engaged = AtomicBoolean(false)
+    private val virtualPlugActive = AtomicBoolean(false)
+    private val rootShellBusy = AtomicBoolean(false)
+    private var watchdogJob: Job? = null
+
+    private var savedVoiceCallVolume: Int? = null
+    private var savedRingVolume: Int? = null
+    private var savedMicMuteState: Boolean? = null
+    private var savedSpeakerphoneState: Boolean? = null
+    private var savedSystemSettings: Map<String, String> = emptyMap()
+
+    @Volatile
+    var lastRouteNote: String = "Normal phone audio"
+        private set
+
+    fun isVirtualPlugActive(): Boolean = virtualPlugActive.get()
+
+    /**
+     * Call synchronously BEFORE telecom.placeCall() and inside TrrnInCallService.attachCall()
+     * so even the very first millisecond of carrier early media or voice ads is silenced.
+     */
+    @SuppressLint("PrivateApi")
+    fun engageSilence(
+        scope: CoroutineScope,
+        muteHardware: Boolean,
+        enableVirtualHeadphone: Boolean,
+        silenceIncomingRing: Boolean = false
+    ) {
+        if (!muteHardware) return
+        val am = audioManager ?: return
+        val firstEngage = engaged.compareAndSet(false, true)
+
+        runCatching {
+            if (firstEngage) {
+                savedVoiceCallVolume = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                savedRingVolume = am.getStreamVolume(AudioManager.STREAM_RING)
+                savedMicMuteState = am.isMicrophoneMute
+                @Suppress("DEPRECATION")
+                savedSpeakerphoneState = am.isSpeakerphoneOn
+            }
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
+            TelecomStateRegistry.setSpeaker(false)
+            runCatching { am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0) }
+            val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL)
+            } else {
+                0
+            }
+            runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0) }
+                .onFailure { runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVol, 0) } }
+            if (silenceIncomingRing) {
+                runCatching { am.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_MUTE, 0) }
+                runCatching { am.setStreamVolume(AudioManager.STREAM_RING, 0, 0) }
+            }
+            // Disable the physical Android microphone during the relayed call
+            am.isMicrophoneMute = true
+            TelecomStateRegistry.setMuted(true)
+        }
+
+        if (enableVirtualHeadphone && !virtualPlugActive.get()) {
+            val plugged = setVirtualWiredHeadphoneConnected(true)
+            if (plugged) {
+                virtualPlugActive.set(true)
+                TelecomStateRegistry.setWiredHeadsetRoute()
+                lastRouteNote = "Virtual 3.5mm headphone active · Android mic disabled"
+                onDiagnostic("Virtual 3.5mm headphone engaged (DEVICE_OUT_WIRED_HEADPHONE) and Android mic muted.")
+            } else {
+                lastRouteNote = "Software + root mute active · Android mic disabled"
+                if (firstEngage) {
+                    onDiagnostic("Virtual 3.5mm AudioSystem call not permitted on this ROM; using strict software + root mute.")
+                }
+            }
+        } else if (!enableVirtualHeadphone && virtualPlugActive.get()) {
+            setVirtualWiredHeadphoneConnected(false)
+            virtualPlugActive.set(false)
+            lastRouteNote = "Software + root mute active · Android mic disabled"
+        } else if (!virtualPlugActive.get()) {
+            lastRouteNote = "Software + root mute active · Android mic disabled"
+        }
+
+        if (firstEngage) {
+            snapshotSystemSettingsAsync(scope, silenceIncomingRing)
+        } else {
+            applyRootSilenceAsync(scope, silenceIncomingRing)
+        }
+
+        ensureWatchdog(scope, muteHardware, enableVirtualHeadphone, silenceIncomingRing)
+    }
+
+    private fun ensureWatchdog(
+        scope: CoroutineScope,
+        muteHardware: Boolean,
+        enableVirtualHeadphone: Boolean,
+        silenceIncomingRing: Boolean
+    ) {
+        if (watchdogJob?.isActive == true) return
+        watchdogJob = scope.launch(Dispatchers.IO) {
+            var ticks = 0
+            while (isActive && engaged.get()) {
+                delay(350L)
+                if (!engaged.get() || !muteHardware) break
+                val am = audioManager ?: break
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    if (am.isSpeakerphoneOn) am.isSpeakerphoneOn = false
+                    if (!am.isMicrophoneMute) am.isMicrophoneMute = true
+                    TelecomStateRegistry.setMuted(true)
+                    if (am.getStreamVolume(AudioManager.STREAM_VOICE_CALL) > 0) {
+                        am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
+                        am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0)
+                    }
+                    if (silenceIncomingRing && am.getStreamVolume(AudioManager.STREAM_RING) > 0) {
+                        am.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_MUTE, 0)
+                        am.setStreamVolume(AudioManager.STREAM_RING, 0, 0)
+                    }
+                    if (enableVirtualHeadphone && virtualPlugActive.get()) {
+                        TelecomStateRegistry.setWiredHeadsetRoute()
+                    }
+                }
+                // Periodically reinforce root stream volume clamp (every ~1.05s) without spamming su
+                ticks++
+                if (ticks % 3 == 0) {
+                    applyRootSilenceSync(silenceIncomingRing)
+                }
+            }
+        }
+    }
+
+    fun restore(scope: CoroutineScope) {
+        watchdogJob?.cancel()
+        watchdogJob = null
+        if (!engaged.compareAndSet(true, false)) {
+            if (virtualPlugActive.compareAndSet(true, false)) {
+                setVirtualWiredHeadphoneConnected(false)
+            }
+            return
+        }
+
+        if (virtualPlugActive.compareAndSet(true, false)) {
+            setVirtualWiredHeadphoneConnected(false)
+            onDiagnostic("Virtual 3.5mm headphone detached — normal audio restored.")
+        }
+
+        val am = audioManager
+        val savedVoice = savedVoiceCallVolume
+        val savedRing = savedRingVolume
+        val savedMute = savedMicMuteState
+        val savedSpeaker = savedSpeakerphoneState
+        val savedSys = savedSystemSettings
+
+        runCatching {
+            if (am != null) {
+                runCatching { am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0) }
+                savedVoice?.let { runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, it, 0) } }
+                savedRing?.let {
+                    runCatching { am.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_UNMUTE, 0) }
+                    runCatching { am.setStreamVolume(AudioManager.STREAM_RING, it, 0) }
+                }
+                val wasMuted = savedMute ?: false
+                runCatching { am.isMicrophoneMute = wasMuted }
+                TelecomStateRegistry.setMuted(wasMuted)
+                @Suppress("DEPRECATION")
+                if (savedSpeaker != null) {
+                    am.isSpeakerphoneOn = savedSpeaker
+                    TelecomStateRegistry.setSpeaker(savedSpeaker)
+                }
+            }
+        }
+
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val cmd = buildString {
+                    if (savedVoice != null) {
+                        append("(cmd audio set-stream-volume 0 $savedVoice 0 2>/dev/null || ")
+                        append("cmd media_session volume --stream 0 --set $savedVoice 2>/dev/null || ")
+                        append("media volume --stream 0 --set $savedVoice 2>/dev/null); ")
+                    }
+                    if (savedRing != null) {
+                        append("(cmd audio set-stream-volume 2 $savedRing 0 2>/dev/null || ")
+                        append("cmd media_session volume --stream 2 --set $savedRing 2>/dev/null || ")
+                        append("media volume --stream 2 --set $savedRing 2>/dev/null); ")
+                    }
+                    savedSys.forEach { (key, value) ->
+                        append("settings put system $key $value 2>/dev/null; ")
+                    }
+                }
+                if (cmd.isNotBlank()) {
+                    ProcessBuilder("su", "-c", cmd).start().waitFor()
+                }
+            }
+        }
+
+        savedVoiceCallVolume = null
+        savedRingVolume = null
+        savedMicMuteState = null
+        savedSpeakerphoneState = null
+        savedSystemSettings = emptyMap()
+        lastRouteNote = "Normal phone audio"
+    }
+
+    private fun snapshotSystemSettingsAsync(scope: CoroutineScope, silenceIncomingRing: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            if (!rootShellBusy.compareAndSet(false, true)) return@launch
+            try {
+                runCatching {
+                    val snapshot = mutableMapOf<String, String>()
+                    val keys = listOf(
+                        "volume_voice_earpiece",
+                        "volume_voice_speaker",
+                        "volume_voice_headset",
+                        "volume_ring_speaker"
+                    )
+                    for (key in keys) {
+                        val proc = ProcessBuilder("su", "-c", "settings get system $key").start()
+                        val v = proc.inputStream.bufferedReader().readText().trim()
+                        proc.waitFor()
+                        if (v.isNotEmpty() && v != "null" && v.all { it.isDigit() }) {
+                            snapshot[key] = v
+                        }
+                    }
+                    if (engaged.get()) {
+                        savedSystemSettings = snapshot
+                    }
+                }
+                if (engaged.get()) {
+                    applyRootSilenceSync(silenceIncomingRing)
+                }
+            } finally {
+                rootShellBusy.set(false)
+            }
+        }
+    }
+
+    private fun applyRootSilenceAsync(scope: CoroutineScope, silenceIncomingRing: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            if (!rootShellBusy.compareAndSet(false, true)) return@launch
+            try {
+                applyRootSilenceSync(silenceIncomingRing)
+            } finally {
+                rootShellBusy.set(false)
+            }
+        }
+    }
+
+    private fun applyRootSilenceSync(silenceIncomingRing: Boolean) {
+        runCatching {
+            val cmd = buildString {
+                append("(cmd audio set-stream-volume 0 0 0 2>/dev/null || ")
+                append("cmd media_session volume --stream 0 --set 0 2>/dev/null || ")
+                append("media volume --stream 0 --set 0 2>/dev/null); ")
+                append("settings put system volume_voice_earpiece 0 2>/dev/null; ")
+                append("settings put system volume_voice_speaker 0 2>/dev/null; ")
+                append("settings put system volume_voice_headset 0 2>/dev/null")
+                if (silenceIncomingRing) {
+                    append("; (cmd audio set-stream-volume 2 0 0 2>/dev/null || ")
+                    append("cmd media_session volume --stream 2 --set 0 2>/dev/null || ")
+                    append("media volume --stream 2 --set 0 2>/dev/null); ")
+                    append("settings put system volume_ring_speaker 0 2>/dev/null")
+                }
+            }
+            ProcessBuilder("su", "-c", cmd).start().waitFor()
+        }
+    }
+
+    /**
+     * Simulates connecting/disconnecting a 3.5mm wired headphone (no mic) via Android's
+     * internal AudioSystem.setDeviceConnectionState().
+     * Succeeds directly when installed as a privileged app with MODIFY_AUDIO_ROUTING.
+     */
+    @SuppressLint("PrivateApi")
+    private fun setVirtualWiredHeadphoneConnected(connected: Boolean): Boolean {
+        val state = if (connected) DEVICE_STATE_AVAILABLE else DEVICE_STATE_UNAVAILABLE
+        // 1. Try AudioDeviceAttributes overload (Android 12+)
+        val modernOk = runCatching {
+            val audioSystemClass = Class.forName("android.media.AudioSystem")
+            val attrClass = Class.forName("android.media.AudioDeviceAttributes")
+            val ctor = attrClass.getConstructor(
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java
+            )
+            // AudioDeviceAttributes.ROLE_OUTPUT = 2, AudioDeviceInfo.TYPE_WIRED_HEADPHONES = 4
+            val attrs = ctor.newInstance(2, 4, "")
+            val method = audioSystemClass.getMethod(
+                "setDeviceConnectionState",
+                attrClass,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+            val res = method.invoke(null, attrs, state, AUDIO_FORMAT_DEFAULT) as? Int ?: -1
+            res == 0
+        }.getOrDefault(false)
+        if (modernOk) return true
+
+        // 2. Try 5-arg legacy overload (Android 6–12+)
+        val legacy5Ok = runCatching {
+            val audioSystemClass = Class.forName("android.media.AudioSystem")
+            val method = audioSystemClass.getMethod(
+                "setDeviceConnectionState",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                Int::class.javaPrimitiveType
+            )
+            val res = method.invoke(
+                null,
+                DEVICE_OUT_WIRED_HEADPHONE,
+                state,
+                "",
+                "SimpleCallVirtualJack",
+                AUDIO_FORMAT_DEFAULT
+            ) as? Int ?: -1
+            res == 0
+        }.getOrDefault(false)
+        if (legacy5Ok) return true
+
+        // 3. Try 4-arg legacy overload
+        return runCatching {
+            val audioSystemClass = Class.forName("android.media.AudioSystem")
+            val method = audioSystemClass.getMethod(
+                "setDeviceConnectionState",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java
+            )
+            val res = method.invoke(
+                null,
+                DEVICE_OUT_WIRED_HEADPHONE,
+                state,
+                "",
+                "SimpleCallVirtualJack"
+            ) as? Int ?: -1
+            res == 0
+        }.getOrDefault(false)
+    }
+
+    companion object {
+        private const val DEVICE_OUT_WIRED_HEADPHONE = 0x8
+        private const val DEVICE_STATE_UNAVAILABLE = 0
+        private const val DEVICE_STATE_AVAILABLE = 1
+        private const val AUDIO_FORMAT_DEFAULT = 0
+    }
+}

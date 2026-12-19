@@ -10,9 +10,9 @@ struct ActorRootView: View {
     var body: some View {
         ZStack {
             Group {
-                if client.isIncomingRinging {
+                if client.isIncomingRinging && client.connectionState == .connected && client.isSocketAlive {
                     IosIncomingCallScreen(client: client)
-                } else if client.isInCall {
+                } else if client.isInCall && client.connectionState == .connected && client.isSocketAlive {
                     IosInCallScreen(client: client)
                 } else if !client.isBound {
                     IosPairingScreen(client: client)
@@ -564,11 +564,11 @@ struct IosKeypadView: View {
                         .font(.system(size: 32))
                         .foregroundColor(.white)
                         .frame(width: 82, height: 82)
-                        .background(client.isDialCooldown ? Color.gray.opacity(0.55) : Color(red: 0.20, green: 0.78, blue: 0.35))
+                        .background(client.canPlaceCalls ? Color(red: 0.20, green: 0.78, blue: 0.35) : Color.gray.opacity(0.45))
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(client.isDialCooldown)
+                .disabled(!client.canPlaceCalls)
 
                 Button {
                     if !dialNumber.isEmpty {
@@ -1409,7 +1409,7 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.6.2")
+                    LabeledContent("Version", value: "1.7.0")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

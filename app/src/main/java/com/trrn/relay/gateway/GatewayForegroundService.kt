@@ -94,6 +94,10 @@ data class GatewayDashboardState(
     val statusNote: String? = null,
     val activeUssdCode: String? = null,
     val activeUssdMessage: String? = null,
+    val muteActualHardware: Boolean = true,
+    val virtualHeadphoneEnabled: Boolean = true,
+    val virtualHeadphoneActive: Boolean = false,
+    val audioRouteNote: String = "Normal phone audio",
     val diagnosticsLog: List<String> = emptyList()
 )
 
@@ -102,6 +106,7 @@ class GatewayForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var prefs: AppPreferences
     private lateinit var audioBridge: GatewayAudioBridge
+    private lateinit var virtualAudioRouter: VirtualAudioRouter
 
     private var wsServer: TrrnWebSocketServer? = null
     private var udpSocket: DatagramSocket? = null
@@ -128,10 +133,6 @@ class GatewayForegroundService : Service() {
     @Volatile private var activeUssdRequestId: String? = null
     private val cancelledUssdRequestIds = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var lastCallEndedAtMs: Long = 0L
-    @Volatile private var hardwareAudioSilenced: Boolean = false
-    private var savedVoiceCallVolume: Int? = null
-    private var savedMicMuteState: Boolean? = null
-    private var savedVoiceSystemSettings: Map<String, String> = emptyMap()
 
     private val authenticatedClients = ConcurrentHashMap<WebSocket, String>()
     private var lastTerminalUdpAddress: InetSocketAddress? = null
@@ -150,6 +151,16 @@ class GatewayForegroundService : Service() {
         super.onCreate()
         prefs = AppPreferences(this)
         audioBridge = GatewayAudioBridge(this) { msg -> appendLog(msg) }
+        virtualAudioRouter = VirtualAudioRouter(this) { msg -> appendLog(msg) }
+        TelecomStateRegistry.onEarlyCallAudioGuard = {
+            if (authenticatedClients.isNotEmpty()) {
+                val isIncoming = TelecomStateRegistry.callDirection.value == "in"
+                engageSilentRelayAudioMode(silenceIncomingRing = isIncoming)
+                if (!isIncoming || TelecomStateRegistry.callState.value == CallState.ACTIVE) {
+                    ensureRelayAudioStarted()
+                }
+            }
+        }
         createNotificationChannel()
     }
 
@@ -202,6 +213,30 @@ class GatewayForegroundService : Service() {
 
     fun setStatusNote(note: String?) {
         _state.value = _state.value.copy(statusNote = note)
+    }
+
+    fun setMuteActualHardware(enabled: Boolean) {
+        prefs.setMuteActualHardwareDuringCall(enabled)
+        _state.value = _state.value.copy(muteActualHardware = enabled)
+        if (!enabled) {
+            virtualAudioRouter.restore(serviceScope)
+            _state.value = _state.value.copy(
+                virtualHeadphoneActive = false,
+                audioRouteNote = "Normal phone audio"
+            )
+        }
+    }
+
+    fun setVirtualHeadphoneEnabled(enabled: Boolean) {
+        prefs.setVirtualHeadphoneEnabled(enabled)
+        _state.value = _state.value.copy(virtualHeadphoneEnabled = enabled)
+        if (!enabled && virtualAudioRouter.isVirtualPlugActive()) {
+            virtualAudioRouter.restore(serviceScope)
+            _state.value = _state.value.copy(
+                virtualHeadphoneActive = false,
+                audioRouteNote = virtualAudioRouter.lastRouteNote
+            )
+        }
     }
 
     fun hangupActiveCall() {
@@ -289,7 +324,11 @@ class GatewayForegroundService : Service() {
             modifyAudioRouting = halReport.hasModifyAudioRouting,
             audioHalStatus = halReport.halStatus.name,
             audioDiagnostic = halReport.diagnosticMessage,
-            checklist = checks
+            checklist = checks,
+            muteActualHardware = prefs.isMuteActualHardwareDuringCall(),
+            virtualHeadphoneEnabled = prefs.isVirtualHeadphoneEnabled(),
+            virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
+            audioRouteNote = virtualAudioRouter.lastRouteNote
         )
 
         appendLog("Actual Phone host started on $localIp")
@@ -499,94 +538,25 @@ class GatewayForegroundService : Service() {
         }
     }
 
-    private fun engageSilentRelayAudioMode() {
-        if (!prefs.isMuteActualHardwareDuringCall()) return
-        val am = getSystemService(AudioManager::class.java) ?: return
-        val captureInitialSettings = !hardwareAudioSilenced
-        runCatching {
-            if (!hardwareAudioSilenced) {
-                savedVoiceCallVolume = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-                savedMicMuteState = am.isMicrophoneMute
-                hardwareAudioSilenced = true
-            }
-            @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = false
-            TelecomStateRegistry.setSpeaker(false)
-            runCatching { am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0) }
-            val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL)
-            } else {
-                0
-            }
-            runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0) }
-                .onFailure { runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVol, 0) } }
-            am.isMicrophoneMute = true
-            TelecomStateRegistry.setMuted(true)
-        }
-        // Reinforce earpiece mute via root shell (many ROMs clamp normal STREAM_VOICE_CALL to 1)
-        serviceScope.launch(Dispatchers.IO) {
-            runCatching {
-                if (captureInitialSettings) {
-                    val snapshot = mutableMapOf<String, String>()
-                    for (key in listOf("volume_voice_earpiece", "volume_voice_speaker", "volume_voice_headset")) {
-                        val proc = ProcessBuilder("su", "-c", "settings get system $key").start()
-                        val v = proc.inputStream.bufferedReader().readText().trim()
-                        proc.waitFor()
-                        if (v.isNotEmpty() && v != "null" && v.all { it.isDigit() }) {
-                            snapshot[key] = v
-                        }
-                    }
-                    savedVoiceSystemSettings = snapshot
-                }
-                val cmd = buildString {
-                    append("(cmd audio set-stream-volume 0 0 0 2>/dev/null || ")
-                    append("cmd media_session volume --stream 0 --set 0 2>/dev/null || ")
-                    append("media volume --stream 0 --set 0 2>/dev/null); ")
-                    append("settings put system volume_voice_earpiece 0 2>/dev/null; ")
-                    append("settings put system volume_voice_speaker 0 2>/dev/null; ")
-                    append("settings put system volume_voice_headset 0 2>/dev/null")
-                }
-                ProcessBuilder("su", "-c", cmd).start().waitFor()
-            }
-        }
+    private fun engageSilentRelayAudioMode(silenceIncomingRing: Boolean = false) {
+        virtualAudioRouter.engageSilence(
+            scope = serviceScope,
+            muteHardware = prefs.isMuteActualHardwareDuringCall(),
+            enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
+            silenceIncomingRing = silenceIncomingRing
+        )
+        _state.value = _state.value.copy(
+            virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
+            audioRouteNote = virtualAudioRouter.lastRouteNote
+        )
     }
 
     private fun restoreNormalAudioMode() {
-        if (!hardwareAudioSilenced) return
-        val am = getSystemService(AudioManager::class.java) ?: return
-        val savedVol = savedVoiceCallVolume
-        val savedMute = savedMicMuteState
-        val savedSys = savedVoiceSystemSettings
-        runCatching {
-            runCatching { am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0) }
-            savedVol?.let { vol ->
-                runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, vol, 0) }
-            }
-            val wasMuted = savedMute ?: false
-            runCatching { am.isMicrophoneMute = wasMuted }
-            TelecomStateRegistry.setMuted(wasMuted)
-        }
-        serviceScope.launch(Dispatchers.IO) {
-            runCatching {
-                val cmd = buildString {
-                    if (savedVol != null) {
-                        append("(cmd audio set-stream-volume 0 $savedVol 0 2>/dev/null || ")
-                        append("cmd media_session volume --stream 0 --set $savedVol 2>/dev/null || ")
-                        append("media volume --stream 0 --set $savedVol 2>/dev/null); ")
-                    }
-                    savedSys.forEach { (key, value) ->
-                        append("settings put system $key $value 2>/dev/null; ")
-                    }
-                }
-                if (cmd.isNotBlank()) {
-                    ProcessBuilder("su", "-c", cmd).start().waitFor()
-                }
-            }
-        }
-        savedVoiceCallVolume = null
-        savedMicMuteState = null
-        savedVoiceSystemSettings = emptyMap()
-        hardwareAudioSilenced = false
+        virtualAudioRouter.restore(serviceScope)
+        _state.value = _state.value.copy(
+            virtualHeadphoneActive = false,
+            audioRouteNote = virtualAudioRouter.lastRouteNote
+        )
     }
 
     private fun ensureRelayAudioStarted(forceRestart: Boolean = false) {
@@ -690,7 +660,7 @@ class GatewayForegroundService : Service() {
                             getSystemService(TelecomManager::class.java)?.silenceRinger()
                         }
                     }
-                    engageSilentRelayAudioMode()
+                    engageSilentRelayAudioMode(silenceIncomingRing = true)
                     startIncomingAckWatchdog(reqId ?: "", number)
                 } else {
                     cancelIncomingAckAndFallbackRing()
@@ -925,10 +895,17 @@ class GatewayForegroundService : Service() {
         }
 
         runCatching {
+            // Silence hardware earpiece, disable Android mic, engage virtual 3.5mm headphone,
+            // and start audio bridge BEFORE Telecom initiates the call so pre-call carrier
+            // voice replies / ads / ringback never play on the Actual phone.
+            engageSilentRelayAudioMode(silenceIncomingRing = false)
             TelecomStateRegistry.prepareOutgoingCall(cleaned, requestId)
+            ensureRelayAudioStarted()
             telecom.placeCall(Uri.fromParts("tel", cleaned, null), extras)
             appendLog("Calling $cleaned silently in background via SIM ${simSlot + 1}")
         }.onFailure { err ->
+            audioBridge.stopBridge()
+            restoreNormalAudioMode()
             appendLog("Could not start call: ${err.message}")
             TelecomStateRegistry.forceState(CallState.FAILED, cleaned)
         }
@@ -1107,6 +1084,7 @@ class GatewayForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        TelecomStateRegistry.onEarlyCallAudioGuard = null
         TelecomStateRegistry.isActorConnected = false
         ussdTimeoutJob?.cancel()
         discoveryBeaconJob?.cancel()

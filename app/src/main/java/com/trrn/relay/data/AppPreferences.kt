@@ -87,6 +87,13 @@ class AppPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_MUTE_ACTUAL_HARDWARE, enabled).apply()
     }
 
+    fun isVirtualHeadphoneEnabled(): Boolean =
+        prefs.getBoolean(KEY_VIRTUAL_HEADPHONE, true)
+
+    fun setVirtualHeadphoneEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VIRTUAL_HEADPHONE, enabled).apply()
+    }
+
     fun isActorBound(): Boolean = !getSavedTerminalToken().isNullOrBlank()
 
     fun getSavedGatewayIp(): String? = prefs.getString(KEY_SAVED_GW_IP, null)
@@ -134,6 +141,7 @@ class AppPreferences(context: Context) {
         private const val KEY_GW_PASSCODE = "gateway_passcode"
         private const val KEY_GW_HAS_BOUND = "gateway_has_bound"
         private const val KEY_MUTE_ACTUAL_HARDWARE = "mute_actual_hardware_during_call"
+        private const val KEY_VIRTUAL_HEADPHONE = "virtual_headphone_during_call"
         private const val KEY_SAVED_GW_IP = "saved_gateway_ip"
         private const val KEY_SAVED_GW_PORT = "saved_gateway_port"
         private const val KEY_SAVED_TERMINAL_TOKEN = "saved_terminal_token"

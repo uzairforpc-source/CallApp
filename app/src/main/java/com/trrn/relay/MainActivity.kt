@@ -47,6 +47,21 @@ class MainActivity : ComponentActivity() {
                     gatewayService?.refreshChecklist()
                 }
 
+                val apkPickerLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri != null) {
+                        gatewayService?.setStatusNote("Installing update in-place via root...")
+                        Thread {
+                            val (_, msg) = ActualChecklistHelper.installApkUpdateViaRoot(this@MainActivity, uri)
+                            runOnUiThread {
+                                gatewayService?.setStatusNote(msg)
+                                gatewayService?.refreshChecklist()
+                            }
+                        }.start()
+                    }
+                }
+
                 val requestPermissionsForRole = { role: AppRole? ->
                     val perms = buildList {
                         add(Manifest.permission.RECORD_AUDIO)
@@ -144,6 +159,16 @@ class MainActivity : ComponentActivity() {
                             onResetPairing = { gatewayService?.resetPairingAndPasscode() },
                             onHangupCall = { gatewayService?.hangupActiveCall() },
                             onDismissUssd = { gatewayService?.dismissActiveUssd() },
+                            onToggleMuteHardware = { gatewayService?.setMuteActualHardware(it) },
+                            onToggleVirtualHeadphone = { gatewayService?.setVirtualHeadphoneEnabled(it) },
+                            onInstallApkUpdate = {
+                                apkPickerLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
+                            },
+                            onUpgradeModule = {
+                                val (_, msg) = ActualChecklistHelper.installHelperModuleViaRoot(this@MainActivity)
+                                gatewayService?.setStatusNote(msg)
+                                gatewayService?.refreshChecklist()
+                            },
                             onSwitchRole = {
                                 stopService(Intent(this@MainActivity, GatewayForegroundService::class.java))
                                 prefs.setSelectedRole(null)

@@ -28,6 +28,9 @@ object TelecomStateRegistry {
     var isActorConnected: Boolean = false
 
     @Volatile
+    var onEarlyCallAudioGuard: (() -> Unit)? = null
+
+    @Volatile
     private var activeService: TrrnInCallService? = null
 
     @Volatile
@@ -77,6 +80,15 @@ object TelecomStateRegistry {
         }
     }
 
+    @Suppress("DEPRECATION")
+    fun setWiredHeadsetRoute() {
+        runOnMain {
+            runCatching {
+                activeService?.setAudioRoute(android.telecom.CallAudioState.ROUTE_WIRED_HEADSET)
+            }
+        }
+    }
+
     fun attachCall(call: Call, context: Context? = null) {
         activeCall?.let { old ->
             callbackRef?.let { cb -> runCatching { old.unregisterCallback(cb) } }
@@ -115,6 +127,14 @@ object TelecomStateRegistry {
         }
         pendingHangupBeforeAttach = false
 
+        // Immediately silence earpiece/mic and start relay capture BEFORE Telecom plays early media or voice ads
+        if (isActorConnected &&
+            state != Call.STATE_DISCONNECTED &&
+            state != Call.STATE_DISCONNECTING
+        ) {
+            onEarlyCallAudioGuard?.invoke()
+        }
+
         updateFromAndroidState(state)
 
         // When Actor is connected, NEVER wake the screen or open a call UI on this phone.
@@ -134,6 +154,12 @@ object TelecomStateRegistry {
                     val updatedNum = call.details?.handle?.schemeSpecificPart
                     if (!updatedNum.isNullOrBlank()) {
                         _activeNumber.value = updatedNum
+                    }
+                    if (isActorConnected &&
+                        newState != Call.STATE_DISCONNECTED &&
+                        newState != Call.STATE_DISCONNECTING
+                    ) {
+                        onEarlyCallAudioGuard?.invoke()
                     }
                     updateFromAndroidState(newState)
                 }
@@ -301,7 +327,7 @@ object TelecomStateRegistry {
 
     private fun updateFromAndroidState(androidState: Int) {
         _callState.value = when (androidState) {
-            Call.STATE_DIALING, Call.STATE_CONNECTING -> CallState.DIALING
+            Call.STATE_NEW, Call.STATE_SELECT_PHONE_ACCOUNT, Call.STATE_DIALING, Call.STATE_CONNECTING -> CallState.DIALING
             Call.STATE_RINGING -> {
                 _callDirection.value = "in"
                 CallState.RINGING

@@ -48,12 +48,23 @@ final class ActorClient: ObservableObject {
     @Published var peerDeviceId: String = ""
     @Published var configStatusMessage: String? = nil
 
+    @Published var isSocketAlive: Bool = false
+
     var isInCall: Bool {
         callState == .dialing || callState == .ringing || callState == .active
     }
 
     var isIncomingRinging: Bool {
         callState == .ringing && callDirection == "in"
+    }
+
+    var canPlaceCalls: Bool {
+        connectionState == .connected &&
+        isSocketAlive &&
+        webSocketTask?.state == .running &&
+        callState == .idle &&
+        !isDialCooldown &&
+        !pendingHangupOnReconnect
     }
 
     private let deviceId: String
@@ -88,6 +99,8 @@ final class ActorClient: ObservableObject {
     private var reconnectAttempt: Int = 0
     private var pendingPasscode: String?
     private var isManualUnpair: Bool = false
+    private var lastServerResponseAt: Date = Date.distantPast
+    private var activeAudioBridgePort: UInt16? = nil
 
     private let defaults = UserDefaults.standard
     private enum Keys {
@@ -870,6 +883,7 @@ final class ActorClient: ObservableObject {
               let env = try? JSONDecoder().decode(SignalingEnvelope.self, from: data) else {
             return
         }
+        lastServerResponseAt = Date()
 
         switch env.type {
         case "AUTH_OK":
@@ -882,6 +896,8 @@ final class ActorClient: ObservableObject {
             isBound = true
             discoveredHostIp = hostAddress
             reconnectAttempt = 0
+            isSocketAlive = true
+            lastServerResponseAt = Date()
             connectionState = .connected
             statusDetail = "Ready"
             errorBanner = nil
@@ -947,6 +963,11 @@ final class ActorClient: ObservableObject {
         case "CALL_STATE":
             let nextState = RemoteCallState(rawValue: env.state ?? "IDLE") ?? .idle
             let prevState = callState
+            // Never open the Call Interface screen if disconnected, mid-disconnect, or right after user hung up
+            if (nextState == .dialing || nextState == .ringing || nextState == .active) &&
+                (!isSocketAlive || connectionState != .connected || pendingHangupOnReconnect) {
+                return
+            }
             if let slot = env.simSlot {
                 selectedSimSlot = slot
             }
@@ -1041,6 +1062,9 @@ final class ActorClient: ObservableObject {
                 }
             } else {
                 callState = nextState
+                if nextState == .dialing && callDirection == "out" {
+                    startAudioBridgeIfNeeded(udpPort: ActorConstants.udpPort, forceRestart: false)
+                }
             }
 
         case "USSD_STATE":
@@ -1099,36 +1123,13 @@ final class ActorClient: ObservableObject {
             } else {
                 audioStatusNote = "Connecting voice audio..."
             }
-            let targetIp = discoveredHostIp ?? activeHostAddress
-            if let token = activeSessionToken,
-               let ip = targetIp,
-               !ip.hasPrefix("ws://") && !ip.hasPrefix("wss://") {
-                let udpPort = UInt16(env.udpPort ?? Int(ActorConstants.udpPort))
-                audioBridge?.stop()
-                let bridge = IosUdpAudioBridge(
-                    hostIp: ip,
-                    port: udpPort,
-                    sessionToken: token,
-                    speakerOn: speakerOn,
-                    muted: muted,
-                    aecEnabled: aecEnabled,
-                    onFirstPacketReceived: { [weak self] in
-                        Task { @MainActor in
-                            if self?.callState == .dialing {
-                                self?.audioStatusNote = "Live ringback audio"
-                            } else {
-                                self?.audioStatusNote = nil
-                            }
-                        }
-                    }
-                )
-                self.audioBridge = bridge
-                bridge.start()
-            }
+            let udpPort = UInt16(env.udpPort ?? Int(ActorConstants.udpPort))
+            startAudioBridgeIfNeeded(udpPort: udpPort, forceRestart: false)
 
         case "AUDIO_STOP":
             audioBridge?.stop()
             audioBridge = nil
+            activeAudioBridgePort = nil
             audioStatusNote = nil
 
         case "CONTACTS_DATA":
@@ -1197,12 +1198,16 @@ final class ActorClient: ObservableObject {
     }
 
     private func handleSocketClosed(hostAddress: String) {
+        isSocketAlive = false
+        lastServerResponseAt = .distantPast
+        activeAudioBridgePort = nil
         heartbeatTask?.cancel()
         autoSyncTask?.cancel()
         NotificationHelper.shared.stopRingtone()
         NotificationHelper.shared.clearIncomingCallNotification()
         audioBridge?.stop()
         audioBridge = nil
+        activeAudioBridgePort = nil
         callKit.reportCallEnded(reason: .failed)
         if callState != .idle {
             if !activeNumber.isEmpty {
@@ -1286,11 +1291,18 @@ final class ActorClient: ObservableObject {
             errorBanner = "Emergency numbers (\(cleaned)) cannot be placed through relay. Use your iPhone emergency dialer directly."
             return
         }
-        guard connectionState == .connected else {
-            errorBanner = "Waiting for your Actual phone to connect."
+        guard connectionState == .connected,
+              isSocketAlive,
+              let task = webSocketTask,
+              task.state == .running,
+              Date().timeIntervalSince(lastServerResponseAt) < 12.0 else {
+            errorBanner = "Not connected to your Actual phone."
+            if isBound && !isManualUnpair && connectionState != .reconnecting && connectionState != .connecting {
+                startDiscovery()
+            }
             return
         }
-        guard callState == .idle else {
+        guard callState == .idle, !pendingHangupOnReconnect else {
             return
         }
         let now = Date()
@@ -1305,17 +1317,10 @@ final class ActorClient: ObservableObject {
         lastDialAt = now
 
         let reqId = UUID().uuidString
+        let targetHost = activeHostAddress ?? discoveredHostIp ?? ""
         errorBanner = nil
-        activeNumber = cleaned
-        activeRequestId = reqId
-        callDirection = "out"
-        callStartedAt = now
-        callDurationSec = 0
-        callState = .dialing
-        BackgroundKeepAlive.shared.pauseForCall()
-        if callKitEnabled {
-            callKit.reportOutgoingCallConnecting(handle: cleaned, displayName: contactName(for: cleaned) ?? cleaned)
-        }
+
+        // Only open the Call Interface screen AFTER the DIAL command actually succeeds on a live socket
         sendEnvelope(
             SignalingEnvelope(
                 type: "DIAL",
@@ -1324,7 +1329,67 @@ final class ActorClient: ObservableObject {
                 simSlot: selectedSimSlot,
                 requestId: reqId
             )
+        ) { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                if error != nil || !self.isSocketAlive || self.connectionState != .connected {
+                    self.errorBanner = "Connection lost — call not started."
+                    if error != nil {
+                        self.handleSocketClosed(hostAddress: targetHost)
+                    }
+                    return
+                }
+                guard self.callState == .idle, !self.pendingHangupOnReconnect else { return }
+                self.activeNumber = cleaned
+                self.activeRequestId = reqId
+                self.callDirection = "out"
+                self.callStartedAt = Date()
+                self.callDurationSec = 0
+                self.callState = .dialing
+                BackgroundKeepAlive.shared.pauseForCall()
+                if self.callKitEnabled {
+                    self.callKit.reportOutgoingCallConnecting(
+                        handle: cleaned,
+                        displayName: self.contactName(for: cleaned) ?? cleaned
+                    )
+                }
+                // Pre-start UDP audio bridge immediately so early carrier voice/ads/ringback play on iPhone
+                self.startAudioBridgeIfNeeded(udpPort: ActorConstants.udpPort, forceRestart: false)
+            }
+        }
+    }
+
+    private func startAudioBridgeIfNeeded(udpPort: UInt16, forceRestart: Bool) {
+        if !forceRestart, audioBridge != nil, activeAudioBridgePort == udpPort {
+            return
+        }
+        let targetIp = discoveredHostIp ?? activeHostAddress
+        guard let token = activeSessionToken,
+              let ip = targetIp,
+              !ip.hasPrefix("ws://") && !ip.hasPrefix("wss://") else {
+            return
+        }
+        audioBridge?.stop()
+        activeAudioBridgePort = udpPort
+        let bridge = IosUdpAudioBridge(
+            hostIp: ip,
+            port: udpPort,
+            sessionToken: token,
+            speakerOn: speakerOn,
+            muted: muted,
+            aecEnabled: aecEnabled,
+            onFirstPacketReceived: { [weak self] in
+                Task { @MainActor in
+                    if self?.callState == .dialing {
+                        self?.audioStatusNote = "Live ringback / carrier audio"
+                    } else {
+                        self?.audioStatusNote = nil
+                    }
+                }
+            }
         )
+        self.audioBridge = bridge
+        bridge.start()
     }
 
     func runUssdCode(_ rawCode: String) {
@@ -1425,6 +1490,7 @@ final class ActorClient: ObservableObject {
         stopCallTimer()
         audioBridge?.stop()
         audioBridge = nil
+        activeAudioBridgePort = nil
         muted = false
         speakerOn = false
         callDirection = "out"
@@ -1460,6 +1526,7 @@ final class ActorClient: ObservableObject {
         stopCallTimer()
         audioBridge?.stop()
         audioBridge = nil
+        activeAudioBridgePort = nil
         muted = false
         speakerOn = false
         callDirection = "out"
@@ -1555,9 +1622,14 @@ final class ActorClient: ObservableObject {
         heartbeatTask = Task {
             var seq: Int64 = 1
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard self.isSocketAlive else { return }
+                    if Date().timeIntervalSince(self.lastServerResponseAt) > 11.0 {
+                        self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "")
+                        return
+                    }
                     self.sendEnvelope(
                         SignalingEnvelope(
                             type: "HEARTBEAT",
@@ -1565,7 +1637,13 @@ final class ActorClient: ObservableObject {
                             seq: seq,
                             timestamp: Int64(Date().timeIntervalSince1970 * 1000)
                         )
-                    )
+                    ) { error in
+                        if error != nil {
+                            Task { @MainActor in
+                                self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "")
+                            }
+                        }
+                    }
                 }
                 seq += 1
             }
@@ -1592,6 +1670,7 @@ final class ActorClient: ObservableObject {
     }
 
     private func closeSocketOnly() {
+        isSocketAlive = false
         heartbeatTask?.cancel()
         autoSyncTask?.cancel()
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
