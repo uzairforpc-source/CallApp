@@ -4,6 +4,7 @@ import CryptoKit
 enum ActorConstants {
     static let wsPort: UInt16 = 47800
     static let udpPort: UInt16 = 47804
+    static let udpDiscoveryPort: UInt16 = 47805
     static let mdnsServiceType = "_trrn._tcp"
     static let protocolVersion = 1
     static let sampleRate: Double = 16000

@@ -3,6 +3,7 @@ import Combine
 import Darwin
 import Network
 import AVFoundation
+import AudioToolbox
 import UIKit
 import Contacts
 
@@ -54,6 +55,7 @@ final class ActorClient: ObservableObject {
     private var webSocketTask: URLSessionWebSocketTask?
     private let urlSession = URLSession(configuration: .default)
     private var browser: NWBrowser?
+    private var beaconListener: UdpBeaconListener?
     private var pathMonitor: NWPathMonitor?
     private var lastPathSignature: String = ""
     private var heartbeatTask: Task<Void, Never>?
@@ -152,6 +154,9 @@ final class ActorClient: ObservableObject {
         helper.onDeclineFromNotification = { [weak self] in
             Task { @MainActor in self?.rejectIncomingCall() }
         }
+        helper.onReplySms = { [weak self] address, body, slot in
+            Task { @MainActor in self?.sendSms(to: address, body: body, simSlot: slot) }
+        }
         helper.onOpenMessages = { [weak self] in
             Task { @MainActor in self?.requestedTab = 3 }
         }
@@ -201,15 +206,21 @@ final class ActorClient: ObservableObject {
             bluetoothWake.start()
         }
         BackgroundKeepAlive.shared.setEnabled(isBound && keepAliveWhileLocked)
+        syncAppBadge()
     }
 
     func handleAppBecameActive() {
+        syncAppBadge()
         guard isBound else { return }
         if connectionState == .connected {
             syncAllDataSilently()
         } else if !isManualUnpair {
             startDiscovery()
         }
+    }
+
+    func syncAppBadge() {
+        NotificationHelper.shared.updateBadge(count: unreadMessagesCount + missedCallsCount)
     }
 
     func requestNotificationPermission() {
@@ -240,6 +251,8 @@ final class ActorClient: ObservableObject {
     func shutdown() {
         pathMonitor?.cancel()
         browser?.cancel()
+        beaconListener?.stop()
+        beaconListener = nil
         heartbeatTask?.cancel()
         autoSyncTask?.cancel()
         durationTask?.cancel()
@@ -273,6 +286,18 @@ final class ActorClient: ObservableObject {
     func toggleAec(_ enabled: Bool) {
         aecEnabled = enabled
         defaults.set(enabled, forKey: Keys.aecEnabled)
+        audioBridge?.setAecEnabled(enabled)
+    }
+
+    func playDtmfFeedback(_ digit: String) {
+        let toneMap: [String: SystemSoundID] = [
+            "0": 1200, "1": 1201, "2": 1202, "3": 1203,
+            "4": 1204, "5": 1205, "6": 1206, "7": 1207,
+            "8": 1208, "9": 1209, "*": 1210, "#": 1211
+        ]
+        if let sid = toneMap[digit] {
+            AudioServicesPlaySystemSound(sid)
+        }
     }
 
     func saveRemoteHostAddress(_ raw: String) {
@@ -395,10 +420,12 @@ final class ActorClient: ObservableObject {
 
     func markMessagesRead() {
         unreadMessagesCount = 0
+        syncAppBadge()
     }
 
     func markRecentsSeen() {
         missedCallsCount = 0
+        syncAppBadge()
     }
 
     func sendSms(to rawNumber: String, body: String, simSlot: Int? = nil, existingRequestId: String? = nil) {
@@ -510,14 +537,32 @@ final class ActorClient: ObservableObject {
         }
         discoveredHostIp = defaults.string(forKey: Keys.boundHostIp)
 
-        // Immediately try Remote/VPN host (e.g., Tailscale IP or wss:// relay) if configured
+        // 1. Immediately attempt Remote/VPN host or last known saved IP without waiting for scan
         let remote = remoteHostAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         if !remote.isEmpty, isBound, let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty {
             if remote.hasPrefix("ws://") || remote.hasPrefix("wss://") {
                 connectWebSocket(address: remote, pin: nil, token: token)
+            } else {
+                connectWebSocket(address: remote, pin: nil, token: token)
             }
+        } else if isBound,
+                  let savedIp = defaults.string(forKey: Keys.boundHostIp), !savedIp.isEmpty,
+                  let token = defaults.string(forKey: Keys.boundToken), !token.isEmpty {
+            connectWebSocket(address: savedIp, pin: nil, token: token)
         }
 
+        // 2. Start instant UDP presence beacon listener (spots Android in < 0.5s even on hotspots)
+        beaconListener?.stop()
+        let listener = UdpBeaconListener(port: ActorConstants.udpDiscoveryPort) { [weak self] foundIp in
+            Task { @MainActor in
+                guard let self, self.connectionState != .connected else { return }
+                self.handleHostFound(foundIp)
+            }
+        }
+        beaconListener = listener
+        listener.start()
+
+        // 3. Start Bonjour/mDNS browsing concurrently
         stopBrowser()
         let descriptor = NWBrowser.Descriptor.bonjour(type: ActorConstants.mdnsServiceType, domain: "local.")
         let nwBrowser = NWBrowser(for: descriptor, using: NWParameters.tcp)
@@ -539,6 +584,7 @@ final class ActorClient: ObservableObject {
         }
         nwBrowser.start(queue: .main)
 
+        // 4. Fallback subnet probe if neither beacon nor Bonjour responds immediately
         Task {
             await probeCommonHostAddresses()
         }
@@ -865,9 +911,11 @@ final class ActorClient: ObservableObject {
                 let wasIncomingMissed = (callDirection == "in" && prevState == .ringing)
                 if wasIncomingMissed && !activeNumber.isEmpty {
                     missedCallsCount += 1
+                    syncAppBadge()
                     NotificationHelper.shared.notifyMissedCall(
                         caller: contactName(for: activeNumber) ?? activeNumber,
-                        simLabel: "SIM \(selectedSimSlot + 1)"
+                        simLabel: "SIM \(selectedSimSlot + 1)",
+                        badgeCount: unreadMessagesCount + missedCallsCount
                     )
                 }
                 if !activeNumber.isEmpty && (prevState == .active || prevState == .dialing || prevState == .ringing) {
@@ -942,7 +990,14 @@ final class ActorClient: ObservableObject {
                !ip.hasPrefix("ws://") && !ip.hasPrefix("wss://") {
                 let udpPort = UInt16(env.udpPort ?? Int(ActorConstants.udpPort))
                 audioBridge?.stop()
-                let bridge = IosUdpAudioBridge(hostIp: ip, port: udpPort, sessionToken: token, speakerOn: speakerOn, muted: muted)
+                let bridge = IosUdpAudioBridge(
+                    hostIp: ip,
+                    port: udpPort,
+                    sessionToken: token,
+                    speakerOn: speakerOn,
+                    muted: muted,
+                    aecEnabled: aecEnabled
+                )
                 self.audioBridge = bridge
                 bridge.start()
             }
@@ -999,10 +1054,13 @@ final class ActorClient: ObservableObject {
                 )
             )
             unreadMessagesCount += 1
+            syncAppBadge()
             NotificationHelper.shared.notifySms(
-                sender: contactName(for: from) ?? from,
+                senderDisplay: contactName(for: from) ?? from,
+                senderAddress: from,
                 body: body,
-                simLabel: "SIM \(slot + 1)"
+                simSlot: slot,
+                badgeCount: unreadMessagesCount + missedCallsCount
             )
 
         case "ERROR":
@@ -1057,7 +1115,8 @@ final class ActorClient: ObservableObject {
         connectionState = .reconnecting
         statusDetail = "Reconnecting to Actual phone..."
         reconnectAttempt += 1
-        let delaySec = min(12.0, pow(2.0, Double(min(reconnectAttempt, 3))))
+        let backoffs: [Double] = [0.4, 0.8, 1.5, 2.5, 4.0]
+        let delaySec = backoffs[min(max(0, reconnectAttempt - 1), backoffs.count - 1)]
         reconnectTask?.cancel()
         reconnectTask = Task {
             try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
@@ -1509,6 +1568,94 @@ final class ActorClient: ObservableObject {
     }
 }
 
+/// Lightweight UDP broadcast listener that catches the Actual Android phone's
+/// periodic presence beacon ("TRRN|<deviceId>|<ip>|<port>") in < 0.5 seconds.
+final class UdpBeaconListener {
+    private let port: UInt16
+    private let onHostDiscovered: (String) -> Void
+    private var sockFd: Int32 = -1
+    private var readSource: DispatchSourceRead?
+    private let queue = DispatchQueue(label: "com.trrn.relay.beacon", qos: .utility)
+
+    init(port: UInt16, onHostDiscovered: @escaping (String) -> Void) {
+        self.port = port
+        self.onHostDiscovered = onHostDiscovered
+    }
+
+    func start() {
+        stop()
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return }
+
+        var reuse: Int32 = 1
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            Darwin.close(fd)
+            return
+        }
+
+        self.sockFd = fd
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in
+            self?.drainPackets()
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+        self.readSource = source
+        source.resume()
+    }
+
+    func stop() {
+        if let src = readSource {
+            readSource = nil
+            sockFd = -1
+            src.cancel()
+        } else if sockFd >= 0 {
+            let fd = sockFd
+            sockFd = -1
+            Darwin.close(fd)
+        }
+    }
+
+    private func drainPackets() {
+        guard sockFd >= 0 else { return }
+        var buffer = [UInt8](repeating: 0, count: 256)
+        while true {
+            let count = Darwin.recv(sockFd, &buffer, buffer.count, 0)
+            if count <= 0 { break }
+            let data = Data(buffer.prefix(count))
+            guard let text = String(data: data, encoding: .utf8),
+                  text.hasPrefix("TRRN|") else { continue }
+            let parts = text.split(separator: "|").map(String.init)
+            if parts.count >= 3 {
+                let ip = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !ip.isEmpty && ip != "127.0.0.1" {
+                    onHostDiscovered(ip)
+                }
+            }
+        }
+    }
+}
+
 final class IosUdpAudioBridge {
     private let connection: NWConnection
     private let cipher: UdpAudioCipher
@@ -1517,10 +1664,13 @@ final class IosUdpAudioBridge {
     private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: ActorConstants.sampleRate, channels: 1, interleaved: true)!
     private var txSeq: UInt32 = 0
     private var isMuted: Bool
+    private var isAecEnabled: Bool
     private var running = false
+    private var queuedBuffers = 0
+    private let maxQueuedBuffers = 4 // Cap playback jitter queue at ~80ms so voice never lags behind
     private let stateLock = NSLock()
 
-    init(hostIp: String, port: UInt16, sessionToken: String, speakerOn: Bool, muted: Bool) {
+    init(hostIp: String, port: UInt16, sessionToken: String, speakerOn: Bool, muted: Bool, aecEnabled: Bool) {
         self.connection = NWConnection(
             host: NWEndpoint.Host(hostIp),
             port: NWEndpoint.Port(rawValue: port) ?? .any,
@@ -1528,6 +1678,7 @@ final class IosUdpAudioBridge {
         )
         self.cipher = UdpAudioCipher(authToken: sessionToken)
         self.isMuted = muted
+        self.isAecEnabled = aecEnabled
         configureAudioSession(speakerOn: speakerOn)
     }
 
@@ -1535,6 +1686,16 @@ final class IosUdpAudioBridge {
         stateLock.lock()
         self.isMuted = muted
         stateLock.unlock()
+    }
+
+    func setAecEnabled(_ enabled: Bool) {
+        stateLock.lock()
+        self.isAecEnabled = enabled
+        let active = self.running
+        stateLock.unlock()
+        if active {
+            try? engine.inputNode.setVoiceProcessingEnabled(enabled)
+        }
     }
 
     func setSpeaker(_ speakerOn: Bool) {
@@ -1549,6 +1710,8 @@ final class IosUdpAudioBridge {
             return
         }
         running = true
+        queuedBuffers = 0
+        let aec = isAecEnabled
         stateLock.unlock()
         connection.start(queue: .global(qos: .userInteractive))
 
@@ -1556,11 +1719,11 @@ final class IosUdpAudioBridge {
         engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
 
         let input = engine.inputNode
-        try? input.setVoiceProcessingEnabled(true)
+        try? input.setVoiceProcessingEnabled(aec)
         let inputFormat = input.outputFormat(forBus: 0)
         guard let converter = AVAudioConverter(from: inputFormat, to: pcmFormat) else { return }
 
-        input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 512, format: inputFormat) { [weak self] buffer, _ in
             guard let self else { return }
             self.stateLock.lock()
             let active = self.running && !self.isMuted
@@ -1596,6 +1759,7 @@ final class IosUdpAudioBridge {
             return
         }
         running = false
+        queuedBuffers = 0
         stateLock.unlock()
         engine.inputNode.removeTap(onBus: 0)
         playerNode.stop()
@@ -1632,16 +1796,32 @@ final class IosUdpAudioBridge {
             self.stateLock.unlock()
             guard stillActive else { return }
             if let data, let (_, pcm) = self.cipher.decryptFrame(data), pcm.count >= 2 {
-                let sampleCount = pcm.count / 2
-                if let buffer = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
-                   let ch = buffer.int16ChannelData {
-                    buffer.frameLength = AVAudioFrameCount(sampleCount)
-                    pcm.withUnsafeBytes { rawPtr in
-                        if let base = rawPtr.baseAddress {
-                            memcpy(ch[0], base, sampleCount * 2)
+                self.stateLock.lock()
+                let backlog = self.queuedBuffers
+                self.stateLock.unlock()
+                // Drop excess queued packets so voice stays real-time with minimal delay
+                if backlog < self.maxQueuedBuffers {
+                    let sampleCount = pcm.count / 2
+                    if let buffer = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
+                       let ch = buffer.int16ChannelData {
+                        buffer.frameLength = AVAudioFrameCount(sampleCount)
+                        pcm.withUnsafeBytes { rawPtr in
+                            if let base = rawPtr.baseAddress {
+                                memcpy(ch[0], base, sampleCount * 2)
+                            }
+                        }
+                        self.stateLock.lock()
+                        self.queuedBuffers += 1
+                        self.stateLock.unlock()
+                        self.playerNode.scheduleBuffer(buffer) { [weak self] in
+                            guard let self else { return }
+                            self.stateLock.lock()
+                            if self.queuedBuffers > 0 {
+                                self.queuedBuffers -= 1
+                            }
+                            self.stateLock.unlock()
                         }
                     }
-                    self.playerNode.scheduleBuffer(buffer)
                 }
             }
             self.receiveNextPacket()
@@ -1650,9 +1830,12 @@ final class IosUdpAudioBridge {
 
     private func configureAudioSession(speakerOn: Bool) {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+        let options: AVAudioSession.CategoryOptions = speakerOn
+            ? [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
+            : [.allowBluetooth, .allowBluetoothA2DP]
+        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
         try? session.setPreferredSampleRate(ActorConstants.sampleRate)
-        try? session.setPreferredIOBufferDuration(0.02)
+        try? session.setPreferredIOBufferDuration(0.015)
         try? session.setActive(true)
         try? session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
     }

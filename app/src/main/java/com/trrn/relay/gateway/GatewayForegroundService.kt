@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
+import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.ConnectivityManager
@@ -62,6 +63,7 @@ import org.java_websocket.server.WebSocketServer
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
@@ -122,9 +124,13 @@ class GatewayForegroundService : Service() {
     @Volatile private var incomingAckReceived: Boolean = false
     @Volatile private var fallbackRingtone: Ringtone? = null
     private var ussdTimeoutJob: Job? = null
+    private var discoveryBeaconJob: Job? = null
     @Volatile private var activeUssdRequestId: String? = null
     private val cancelledUssdRequestIds = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var lastCallEndedAtMs: Long = 0L
+    @Volatile private var hardwareAudioSilenced: Boolean = false
+    private var savedVoiceCallVolume: Int? = null
+    private var savedMicMuteState: Boolean? = null
 
     private val authenticatedClients = ConcurrentHashMap<WebSocket, String>()
     private var lastTerminalUdpAddress: InetSocketAddress? = null
@@ -219,6 +225,7 @@ class GatewayForegroundService : Service() {
         bluetoothWakeHelper?.stop()
         authenticatedClients.keys.forEach { runCatching { it.close() } }
         authenticatedClients.clear()
+        restoreNormalAudioMode()
         TelecomStateRegistry.isActorConnected = false
         val (newToken, newCode) = prefs.resetGatewayBinding()
         udpCipher = UdpAudioCipher(newToken)
@@ -287,6 +294,7 @@ class GatewayForegroundService : Service() {
         appendLog("Actual Phone host started on $localIp")
         startWebSocketServer()
         startUdpRelay()
+        startDiscoveryBeacon()
         registerMdnsService(localIp, deviceId, primary?.carrier ?: "No SIM", halReport.halStatus.name)
         registerNetworkCallback()
         registerContentObservers()
@@ -349,18 +357,21 @@ class GatewayForegroundService : Service() {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 serviceScope.launch {
-                    delay(800)
+                    delay(600)
                     val newIp = resolveLocalIpv4Address()
-                    if (newIp != _state.value.localIp) {
+                    val changed = newIp != _state.value.localIp
+                    if (changed) {
                         _state.value = _state.value.copy(localIp = newIp)
                         appendLog("Network changed — ready at $newIp")
-                        runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
-                        registerMdnsService(
-                            newIp,
-                            _state.value.deviceId,
-                            _state.value.simCarrier,
-                            _state.value.audioHalStatus
-                        )
+                    }
+                    runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
+                    registerMdnsService(
+                        newIp,
+                        _state.value.deviceId,
+                        _state.value.simCarrier,
+                        _state.value.audioHalStatus
+                    )
+                    if (changed) {
                         broadcastHostStatus()
                     }
                 }
@@ -400,8 +411,13 @@ class GatewayForegroundService : Service() {
             acquire()
         }
         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        @Suppress("DEPRECATION")
-        wifiLock = wifi?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "SimpleCall::WifiLock")?.apply {
+        val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        wifiLock = wifi?.createWifiLock(lockMode, "SimpleCall::WifiLock")?.apply {
             setReferenceCounted(false)
             acquire()
         }
@@ -435,6 +451,95 @@ class GatewayForegroundService : Service() {
                 appendLog("Voice channel stopped: ${err.message}")
             }
         }
+    }
+
+    /**
+     * Periodically broadcasts a lightweight UDP presence beacon so the paired Actor iPhone
+     * discovers this phone in under a second even when mDNS/Bonjour is slow on hotspots.
+     */
+    private fun startDiscoveryBeacon() {
+        discoveryBeaconJob?.cancel()
+        discoveryBeaconJob = serviceScope.launch {
+            runCatching {
+                DatagramSocket().use { sock ->
+                    sock.broadcast = true
+                    while (isActive) {
+                        val ip = resolveLocalIpv4Address()
+                        if (ip != _state.value.localIp && ip != "127.0.0.1") {
+                            _state.value = _state.value.copy(localIp = ip)
+                        }
+                        if (ip != "127.0.0.1") {
+                            val payload = "TRRN|${_state.value.deviceId}|$ip|${TrrnConstants.WS_PORT}"
+                                .toByteArray(Charsets.UTF_8)
+                            val targets = buildSet {
+                                add(InetAddress.getByName("255.255.255.255"))
+                                runCatching {
+                                    NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { nif ->
+                                        if (!nif.isLoopback && nif.isUp) {
+                                            nif.interfaceAddresses.forEach { ia ->
+                                                ia.broadcast?.let { bcast ->
+                                                    if (bcast is Inet4Address) add(bcast)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for (dest in targets) {
+                                runCatching {
+                                    sock.send(DatagramPacket(payload, payload.size, dest, TrrnConstants.UDP_DISCOVERY_PORT))
+                                }
+                            }
+                        }
+                        delay(1500L)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun engageSilentRelayAudioMode() {
+        if (!prefs.isMuteActualHardwareDuringCall()) return
+        val am = getSystemService(AudioManager::class.java) ?: return
+        runCatching {
+            if (!hardwareAudioSilenced) {
+                savedVoiceCallVolume = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+                savedMicMuteState = am.isMicrophoneMute
+                hardwareAudioSilenced = true
+            }
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
+            TelecomStateRegistry.setSpeaker(false)
+            val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL)
+            } else {
+                0
+            }
+            runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, 0, 0) }
+                .onFailure { runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, minVol, 0) } }
+            am.isMicrophoneMute = true
+            TelecomStateRegistry.setMuted(true)
+        }
+    }
+
+    private fun restoreNormalAudioMode() {
+        if (!hardwareAudioSilenced) return
+        val am = getSystemService(AudioManager::class.java) ?: return
+        runCatching {
+            savedVoiceCallVolume?.let { vol ->
+                runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, vol, 0) }
+            }
+            savedMicMuteState?.let { wasMuted ->
+                runCatching { am.isMicrophoneMute = wasMuted }
+                TelecomStateRegistry.setMuted(wasMuted)
+            } ?: run {
+                runCatching { am.isMicrophoneMute = false }
+                TelecomStateRegistry.setMuted(false)
+            }
+        }
+        savedVoiceCallVolume = null
+        savedMicMuteState = null
+        hardwareAudioSilenced = false
     }
 
     private fun registerMdnsService(ip: String, deviceId: String, carrier: String, halStatus: String) {
@@ -507,12 +612,16 @@ class GatewayForegroundService : Service() {
                             getSystemService(TelecomManager::class.java)?.silenceRinger()
                         }
                     }
+                    engageSilentRelayAudioMode()
                     startIncomingAckWatchdog(reqId ?: "", number)
                 } else {
                     cancelIncomingAckAndFallbackRing()
                 }
 
-                if (callState == CallState.ACTIVE) {
+                if (callState == CallState.DIALING) {
+                    engageSilentRelayAudioMode()
+                } else if (callState == CallState.ACTIVE) {
+                    engageSilentRelayAudioMode()
                     val report = audioBridge.startBridge(serviceScope) { pcmFrame ->
                         val target = lastTerminalUdpAddress ?: return@startBridge
                         val encrypted = udpCipher?.encryptFrame(
@@ -541,6 +650,7 @@ class GatewayForegroundService : Service() {
                         lastCallEndedAtMs = System.currentTimeMillis()
                     }
                     audioBridge.stopBridge()
+                    restoreNormalAudioMode()
                     broadcastSignaling(SignalingEnvelope(type = "AUDIO_STOP", reason = callState.name))
                     if (callState == CallState.ENDED || callState == CallState.FAILED) {
                         serviceScope.launch {
@@ -916,6 +1026,7 @@ class GatewayForegroundService : Service() {
     override fun onDestroy() {
         TelecomStateRegistry.isActorConnected = false
         ussdTimeoutJob?.cancel()
+        discoveryBeaconJob?.cancel()
         simPollJob?.cancel()
         smsSyncJob?.cancel()
         callLogSyncJob?.cancel()
@@ -924,6 +1035,7 @@ class GatewayForegroundService : Service() {
         runCatching { smsObserver?.let { contentResolver.unregisterContentObserver(it) } }
         runCatching { callLogObserver?.let { contentResolver.unregisterContentObserver(it) } }
         audioBridge.stopBridge()
+        restoreNormalAudioMode()
         runCatching { wsServer?.stop(500) }
         runCatching { udpSocket?.close() }
         runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
@@ -1164,7 +1276,12 @@ class GatewayForegroundService : Service() {
 
         override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
             authenticatedClients.remove(conn)
-            TelecomStateRegistry.isActorConnected = authenticatedClients.isNotEmpty()
+            val anyLeft = authenticatedClients.isNotEmpty()
+            TelecomStateRegistry.isActorConnected = anyLeft
+            if (!anyLeft) {
+                audioBridge.stopBridge()
+                restoreNormalAudioMode()
+            }
             _state.value = _state.value.copy(connectedTerminals = authenticatedClients.size)
         }
 

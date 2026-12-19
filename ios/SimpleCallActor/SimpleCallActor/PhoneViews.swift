@@ -95,7 +95,7 @@ struct ActorRootView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background((client.isInCall ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color.white).ignoresSafeArea())
+        .background((client.isInCall ? Color(red: 0.07, green: 0.11, blue: 0.18) : Color.white).ignoresSafeArea())
         .onChange(of: client.callState) { next in
             if next == .idle {
                 dialNumber = ""
@@ -173,80 +173,150 @@ struct IosUssdOverlay: View {
     }
 }
 
+/// Half-transparent frosted glass call backdrop inspired by iOS wallpaper translucency.
+/// iOS restricts third-party apps from reading the user's private Home Screen wallpaper image,
+/// so we pair soft ambient color orbs with a dark-tinted `.ultraThinMaterial` glass layer.
+struct GlassCallBackground: View {
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.08, green: 0.16, blue: 0.28),
+                    Color(red: 0.06, green: 0.10, blue: 0.18),
+                    Color(red: 0.11, green: 0.09, blue: 0.20)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+
+            Circle()
+                .fill(Color(red: 0.15, green: 0.62, blue: 0.68).opacity(0.42))
+                .frame(width: 340, height: 340)
+                .offset(x: -110, y: -240)
+                .blur(radius: 75)
+
+            Circle()
+                .fill(Color(red: 0.34, green: 0.42, blue: 0.88).opacity(0.38))
+                .frame(width: 360, height: 360)
+                .offset(x: 130, y: -90)
+                .blur(radius: 85)
+
+            Circle()
+                .fill(Color(red: 0.16, green: 0.72, blue: 0.45).opacity(0.24))
+                .frame(width: 300, height: 300)
+                .offset(x: -80, y: 260)
+                .blur(radius: 80)
+
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .opacity(0.55)
+
+            Color.black.opacity(0.18)
+        }
+        .ignoresSafeArea()
+    }
+}
+
+private func callerInitials(for title: String) -> String {
+    let words = title.split(separator: " ").prefix(2)
+    let letters = words.compactMap { $0.first }.map { String($0).uppercased() }.joined()
+    if !letters.isEmpty && letters.rangeOfCharacter(from: .letters) != nil {
+        return letters
+    }
+    return "#"
+}
+
 struct IosIncomingCallScreen: View {
     @ObservedObject var client: ActorClient
 
+    private var callerTitle: String {
+        client.contactName(for: client.activeNumber) ?? (client.activeNumber.isEmpty ? "Unknown Caller" : client.activeNumber)
+    }
+
     var body: some View {
-        VStack {
-            VStack(spacing: 8) {
-                Text("SIM \(client.selectedSimSlot + 1) · Incoming Call")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundColor(Color(white: 0.75))
+        ZStack {
+            GlassCallBackground()
 
-                if let name = client.contactName(for: client.activeNumber) {
-                    Text(name)
-                        .font(.system(size: 38, weight: .regular))
-                        .foregroundColor(.white)
-                        .multilineTextAlignment(.center)
-                    Text(client.activeNumber)
-                        .font(.title3)
-                        .foregroundColor(Color(white: 0.72))
-                } else {
-                    Text(client.activeNumber.isEmpty ? "Unknown Caller" : client.activeNumber)
-                        .font(.system(size: 38, weight: .regular))
-                        .foregroundColor(.white)
-                        .multilineTextAlignment(.center)
-                }
-            }
-            .padding(.top, 78)
-            .padding(.horizontal, 24)
+            VStack {
+                VStack(spacing: 14) {
+                    Text("SIM \(client.selectedSimSlot + 1) · Incoming Call")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.white.opacity(0.82))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
 
-            Spacer()
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                        .frame(width: 94, height: 94)
+                        .overlay(
+                            Text(callerInitials(for: callerTitle))
+                                .font(.system(size: 36, weight: .light))
+                                .foregroundColor(.white)
+                        )
+                        .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                        .padding(.top, 6)
 
-            HStack(spacing: 68) {
-                VStack(spacing: 10) {
-                    Button {
-                        client.rejectIncomingCall()
-                    } label: {
-                        Image(systemName: "phone.down.fill")
-                            .font(.system(size: 32))
+                    if let name = client.contactName(for: client.activeNumber) {
+                        Text(name)
+                            .font(.system(size: 38, weight: .regular))
                             .foregroundColor(.white)
-                            .frame(width: 82, height: 82)
-                            .background(Color(red: 1.0, green: 0.23, blue: 0.19))
-                            .clipShape(Circle())
-                    }
-                    Text("Decline")
-                        .font(.subheadline)
-                        .foregroundColor(.white)
-                }
-
-                VStack(spacing: 10) {
-                    Button {
-                        client.answerIncomingCall()
-                    } label: {
-                        Image(systemName: "phone.fill")
-                            .font(.system(size: 32))
+                            .multilineTextAlignment(.center)
+                        Text(client.activeNumber)
+                            .font(.title3)
+                            .foregroundColor(.white.opacity(0.75))
+                    } else {
+                        Text(callerTitle)
+                            .font(.system(size: 38, weight: .regular))
                             .foregroundColor(.white)
-                            .frame(width: 82, height: 82)
-                            .background(Color(red: 0.20, green: 0.78, blue: 0.35))
-                            .clipShape(Circle())
+                            .multilineTextAlignment(.center)
                     }
-                    Text("Accept")
-                        .font(.subheadline)
-                        .foregroundColor(.white)
                 }
+                .padding(.top, 68)
+                .padding(.horizontal, 24)
+
+                Spacer()
+
+                HStack(spacing: 72) {
+                    VStack(spacing: 10) {
+                        Button {
+                            client.rejectIncomingCall()
+                        } label: {
+                            Image(systemName: "phone.down.fill")
+                                .font(.system(size: 32))
+                                .foregroundColor(.white)
+                                .frame(width: 82, height: 82)
+                                .background(Color(red: 1.0, green: 0.23, blue: 0.19).opacity(0.92))
+                                .clipShape(Circle())
+                                .shadow(color: Color.red.opacity(0.35), radius: 14, y: 6)
+                        }
+                        Text("Decline")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.white.opacity(0.9))
+                    }
+
+                    VStack(spacing: 10) {
+                        Button {
+                            client.answerIncomingCall()
+                        } label: {
+                            Image(systemName: "phone.fill")
+                                .font(.system(size: 32))
+                                .foregroundColor(.white)
+                                .frame(width: 82, height: 82)
+                                .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.94))
+                                .clipShape(Circle())
+                                .shadow(color: Color.green.opacity(0.35), radius: 14, y: 6)
+                        }
+                        Text("Accept")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.white.opacity(0.9))
+                    }
+                }
+                .padding(.bottom, 64)
             }
-            .padding(.bottom, 64)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            LinearGradient(
-                colors: [Color(red: 0.10, green: 0.14, blue: 0.18), Color(red: 0.08, green: 0.08, blue: 0.10)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea()
-        )
     }
 }
 
@@ -530,83 +600,172 @@ struct IosKeypadView: View {
 
 struct IosInCallScreen: View {
     @ObservedObject var client: ActorClient
+    @State private var showKeypad = false
+    @State private var dtmfDigits = ""
+
+    private let keypadRows: [[String]] = [
+        ["1", "2", "3"],
+        ["4", "5", "6"],
+        ["7", "8", "9"],
+        ["*", "0", "#"]
+    ]
+
+    private var callerTitle: String {
+        client.contactName(for: client.activeNumber) ?? (client.activeNumber.isEmpty ? "Calling..." : client.activeNumber)
+    }
 
     var body: some View {
-        VStack {
-            VStack(spacing: 6) {
-                Text("SIM \(client.selectedSimSlot + 1)")
-                    .font(.caption.weight(.medium))
-                    .foregroundColor(Color(white: 0.68))
-                if let name = client.contactName(for: client.activeNumber) {
-                    Text(name)
-                        .font(.system(size: 34, weight: .regular))
-                        .foregroundColor(.white)
-                    Text(client.activeNumber)
-                        .font(.subheadline)
-                        .foregroundColor(Color(white: 0.68))
+        ZStack {
+            GlassCallBackground()
+
+            VStack {
+                VStack(spacing: 8) {
+                    Text("SIM \(client.selectedSimSlot + 1)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white.opacity(0.82))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+
+                    if let name = client.contactName(for: client.activeNumber) {
+                        Text(name)
+                            .font(.system(size: 36, weight: .regular))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                        Text(client.activeNumber)
+                            .font(.subheadline)
+                            .foregroundColor(.white.opacity(0.75))
+                    } else {
+                        Text(callerTitle)
+                            .font(.system(size: 36, weight: .regular))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    Text(statusText)
+                        .font(.system(size: 18, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.82))
+                }
+                .padding(.top, 58)
+                .padding(.horizontal, 24)
+
+                Spacer()
+
+                if showKeypad {
+                    VStack(spacing: 12) {
+                        if !dtmfDigits.isEmpty {
+                            Text(dtmfDigits)
+                                .font(.title2.monospaced())
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                                .padding(.bottom, 4)
+                        }
+                        ForEach(keypadRows, id: \.self) { row in
+                            HStack(spacing: 26) {
+                                ForEach(row, id: \.self) { digit in
+                                    Button {
+                                        dtmfDigits.append(digit)
+                                        client.playDtmfFeedback(digit)
+                                    } label: {
+                                        Text(digit)
+                                            .font(.system(size: 28, weight: .regular))
+                                            .foregroundColor(.white)
+                                            .frame(width: 72, height: 72)
+                                            .background(.ultraThinMaterial)
+                                            .clipShape(Circle())
+                                            .overlay(Circle().stroke(Color.white.opacity(0.20), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.bottom, 16)
                 } else {
-                    Text(client.activeNumber)
-                        .font(.system(size: 34, weight: .regular))
-                        .foregroundColor(.white)
-                }
-                Text(statusText)
-                    .font(.system(size: 17))
-                    .foregroundColor(Color(white: 0.68))
-            }
-            .padding(.top, 64)
+                    HStack(spacing: 30) {
+                        glassCallButton(
+                            systemName: client.muted ? "mic.slash.fill" : "mic.fill",
+                            label: "mute",
+                            isActive: client.muted
+                        ) {
+                            client.toggleMute()
+                        }
 
-            Spacer()
+                        glassCallButton(
+                            systemName: "circle.grid.3x3.fill",
+                            label: "keypad",
+                            isActive: false
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showKeypad = true
+                            }
+                        }
 
-            HStack(spacing: 42) {
-                VStack(spacing: 8) {
-                    Button {
-                        client.toggleMute()
-                    } label: {
-                        Image(systemName: client.muted ? "mic.slash.fill" : "mic.fill")
-                            .font(.system(size: 26))
-                            .foregroundColor(client.muted ? .black : .white)
-                            .frame(width: 76, height: 76)
-                            .background(client.muted ? Color.white : Color(white: 0.22))
-                            .clipShape(Circle())
+                        glassCallButton(
+                            systemName: "speaker.wave.3.fill",
+                            label: "speaker",
+                            isActive: client.speakerOn
+                        ) {
+                            client.toggleSpeaker()
+                        }
                     }
-                    Text("mute")
-                        .font(.caption)
-                        .foregroundColor(.white)
+                    .padding(.horizontal, 24)
                 }
 
-                VStack(spacing: 8) {
-                    Button {
-                        client.toggleSpeaker()
-                    } label: {
-                        Image(systemName: "speaker.wave.3.fill")
-                            .font(.system(size: 26))
-                            .foregroundColor(client.speakerOn ? .black : .white)
-                            .frame(width: 76, height: 76)
-                            .background(client.speakerOn ? Color.white : Color(white: 0.22))
-                            .clipShape(Circle())
+                Spacer()
+
+                HStack(spacing: 48) {
+                    if showKeypad {
+                        Color.clear.frame(width: 64, height: 64)
                     }
-                    Text("speaker")
-                        .font(.caption)
+
+                    Button {
+                        client.hangupCall(bypassDebounce: true)
+                    } label: {
+                        Image(systemName: "phone.down.fill")
+                            .font(.system(size: 32))
+                            .foregroundColor(.white)
+                            .frame(width: 82, height: 82)
+                            .background(Color(red: 1.0, green: 0.23, blue: 0.19).opacity(0.94))
+                            .clipShape(Circle())
+                            .shadow(color: Color.red.opacity(0.35), radius: 14, y: 6)
+                    }
+
+                    if showKeypad {
+                        Button("Hide") {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showKeypad = false
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
                         .foregroundColor(.white)
+                        .frame(width: 64, height: 64)
+                    }
                 }
+                .padding(.bottom, 54)
             }
-
-            Spacer()
-
-            Button {
-                client.hangupCall(bypassDebounce: true)
-            } label: {
-                Image(systemName: "phone.down.fill")
-                    .font(.system(size: 32))
-                    .foregroundColor(.white)
-                    .frame(width: 82, height: 82)
-                    .background(Color(red: 1.0, green: 0.23, blue: 0.19))
-                    .clipShape(Circle())
-            }
-            .padding(.bottom, 54)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(red: 0.11, green: 0.11, blue: 0.12).ignoresSafeArea())
+    }
+
+    @ViewBuilder
+    private func glassCallButton(systemName: String, label: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        VStack(spacing: 8) {
+            Button(action: action) {
+                Image(systemName: systemName)
+                    .font(.system(size: 26))
+                    .foregroundColor(isActive ? .black : .white)
+                    .frame(width: 76, height: 76)
+                    .background(isActive ? AnyShapeStyle(Color.white.opacity(0.92)) : AnyShapeStyle(.ultraThinMaterial))
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(isActive ? 0.5 : 0.22), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundColor(.white.opacity(0.9))
+        }
     }
 
     private var statusText: String {
@@ -1210,7 +1369,7 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.5.2")
+                    LabeledContent("Version", value: "1.6.0")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

@@ -80,6 +80,13 @@ class AppPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_GW_HAS_BOUND, bound).apply()
     }
 
+    fun isMuteActualHardwareDuringCall(): Boolean =
+        prefs.getBoolean(KEY_MUTE_ACTUAL_HARDWARE, true)
+
+    fun setMuteActualHardwareDuringCall(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_MUTE_ACTUAL_HARDWARE, enabled).apply()
+    }
+
     fun isActorBound(): Boolean = !getSavedTerminalToken().isNullOrBlank()
 
     fun getSavedGatewayIp(): String? = prefs.getString(KEY_SAVED_GW_IP, null)
@@ -126,6 +133,7 @@ class AppPreferences(context: Context) {
         private const val KEY_GW_TOKEN = "gateway_auth_token"
         private const val KEY_GW_PASSCODE = "gateway_passcode"
         private const val KEY_GW_HAS_BOUND = "gateway_has_bound"
+        private const val KEY_MUTE_ACTUAL_HARDWARE = "mute_actual_hardware_during_call"
         private const val KEY_SAVED_GW_IP = "saved_gateway_ip"
         private const val KEY_SAVED_GW_PORT = "saved_gateway_port"
         private const val KEY_SAVED_TERMINAL_TOKEN = "saved_terminal_token"

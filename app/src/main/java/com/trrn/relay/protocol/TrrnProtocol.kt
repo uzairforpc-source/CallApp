@@ -14,6 +14,7 @@ import javax.crypto.spec.SecretKeySpec
 object TrrnConstants {
     const val WS_PORT = 47800
     const val UDP_PORT = 47804
+    const val UDP_DISCOVERY_PORT = 47805
     const val MDNS_SERVICE_TYPE = "_trrn._tcp."
     const val PROTOCOL_VERSION = 1
 

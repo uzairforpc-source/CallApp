@@ -186,6 +186,8 @@ final class CallKitManager: NSObject, CXProviderDelegate {
 
     private func configureVoiceAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+        try? session.setPreferredSampleRate(ActorConstants.sampleRate)
+        try? session.setPreferredIOBufferDuration(0.015)
     }
 }

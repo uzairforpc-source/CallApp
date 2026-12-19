@@ -10,6 +10,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Process
 import androidx.core.content.ContextCompat
 import com.trrn.relay.protocol.AudioHalStatus
 import com.trrn.relay.protocol.TrrnConstants
@@ -106,12 +107,12 @@ class GatewayAudioBridge(
             return report
         }
 
-        // 1. Setup AudioTrack routed to TYPE_TELEPHONY for uplink injection (device-dependent)
+        // 1. Setup low-latency AudioTrack routed to TYPE_TELEPHONY for uplink injection
         val minTrackBuf = AudioTrack.getMinBufferSize(
             TrrnConstants.SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 4)
+        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 2)
 
         if (report.telephonyOutputDevice != null) {
             val track = AudioTrack.Builder()
@@ -130,13 +131,14 @@ class GatewayAudioBridge(
                 )
                 .setBufferSizeInBytes(minTrackBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
 
             val routed = track.setPreferredDevice(report.telephonyOutputDevice)
             if (!routed) {
                 onDiagnostic("WARN: AudioTrack.setPreferredDevice(TYPE_TELEPHONY) returned false on this HAL.")
             } else {
-                onDiagnostic("AudioTrack routed to TYPE_TELEPHONY (${report.telephonyOutputDevice.id}).")
+                onDiagnostic("Low-latency AudioTrack routed to TYPE_TELEPHONY (${report.telephonyOutputDevice.id}).")
             }
             track.play()
             audioTrack = track
@@ -149,7 +151,7 @@ class GatewayAudioBridge(
             TrrnConstants.SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 4)
+        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 2)
 
         val candidateSources = listOf(
             MediaRecorder.AudioSource.VOICE_CALL,
@@ -191,6 +193,7 @@ class GatewayAudioBridge(
         initializedRecord.startRecording()
 
         captureJob = scope.launch(Dispatchers.IO) {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val frame = ByteArray(TrrnConstants.PCM_BYTES_PER_FRAME)
             while (isActive && running.get()) {
                 val read = initializedRecord.read(frame, 0, frame.size)
@@ -205,7 +208,11 @@ class GatewayAudioBridge(
 
     fun writeRemoteUplinkPcm(pcmFrame: ByteArray) {
         if (!running.get()) return
-        audioTrack?.write(pcmFrame, 0, pcmFrame.size)
+        val track = audioTrack ?: return
+        // Non-blocking write prevents stale packets from stalling the UDP receive loop and piling up delay
+        runCatching {
+            track.write(pcmFrame, 0, pcmFrame.size, AudioTrack.WRITE_NON_BLOCKING)
+        }
     }
 
     fun stopBridge() {
