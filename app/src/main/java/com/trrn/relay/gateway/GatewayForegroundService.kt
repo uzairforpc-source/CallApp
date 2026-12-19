@@ -131,6 +131,7 @@ class GatewayForegroundService : Service() {
     @Volatile private var hardwareAudioSilenced: Boolean = false
     private var savedVoiceCallVolume: Int? = null
     private var savedMicMuteState: Boolean? = null
+    private var savedVoiceSystemSettings: Map<String, String> = emptyMap()
 
     private val authenticatedClients = ConcurrentHashMap<WebSocket, String>()
     private var lastTerminalUdpAddress: InetSocketAddress? = null
@@ -501,6 +502,7 @@ class GatewayForegroundService : Service() {
     private fun engageSilentRelayAudioMode() {
         if (!prefs.isMuteActualHardwareDuringCall()) return
         val am = getSystemService(AudioManager::class.java) ?: return
+        val captureInitialSettings = !hardwareAudioSilenced
         runCatching {
             if (!hardwareAudioSilenced) {
                 savedVoiceCallVolume = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
@@ -521,10 +523,29 @@ class GatewayForegroundService : Service() {
             am.isMicrophoneMute = true
             TelecomStateRegistry.setMuted(true)
         }
-        // Reinforce earpiece mute via root shell since many Android ROMs clamp normal STREAM_VOICE_CALL to 1
+        // Reinforce earpiece mute via root shell (many ROMs clamp normal STREAM_VOICE_CALL to 1)
         serviceScope.launch(Dispatchers.IO) {
             runCatching {
-                val cmd = "(cmd media_session volume --stream 0 --set 0 2>/dev/null || media volume --stream 0 --set 0 2>/dev/null)"
+                if (captureInitialSettings) {
+                    val snapshot = mutableMapOf<String, String>()
+                    for (key in listOf("volume_voice_earpiece", "volume_voice_speaker", "volume_voice_headset")) {
+                        val proc = ProcessBuilder("su", "-c", "settings get system $key").start()
+                        val v = proc.inputStream.bufferedReader().readText().trim()
+                        proc.waitFor()
+                        if (v.isNotEmpty() && v != "null" && v.all { it.isDigit() }) {
+                            snapshot[key] = v
+                        }
+                    }
+                    savedVoiceSystemSettings = snapshot
+                }
+                val cmd = buildString {
+                    append("(cmd audio set-stream-volume 0 0 0 2>/dev/null || ")
+                    append("cmd media_session volume --stream 0 --set 0 2>/dev/null || ")
+                    append("media volume --stream 0 --set 0 2>/dev/null); ")
+                    append("settings put system volume_voice_earpiece 0 2>/dev/null; ")
+                    append("settings put system volume_voice_speaker 0 2>/dev/null; ")
+                    append("settings put system volume_voice_headset 0 2>/dev/null")
+                }
                 ProcessBuilder("su", "-c", cmd).start().waitFor()
             }
         }
@@ -535,6 +556,7 @@ class GatewayForegroundService : Service() {
         val am = getSystemService(AudioManager::class.java) ?: return
         val savedVol = savedVoiceCallVolume
         val savedMute = savedMicMuteState
+        val savedSys = savedVoiceSystemSettings
         runCatching {
             runCatching { am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0) }
             savedVol?.let { vol ->
@@ -544,16 +566,26 @@ class GatewayForegroundService : Service() {
             runCatching { am.isMicrophoneMute = wasMuted }
             TelecomStateRegistry.setMuted(wasMuted)
         }
-        if (savedVol != null) {
-            serviceScope.launch(Dispatchers.IO) {
-                runCatching {
-                    val cmd = "(cmd media_session volume --stream 0 --set $savedVol 2>/dev/null || media volume --stream 0 --set $savedVol 2>/dev/null)"
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                val cmd = buildString {
+                    if (savedVol != null) {
+                        append("(cmd audio set-stream-volume 0 $savedVol 0 2>/dev/null || ")
+                        append("cmd media_session volume --stream 0 --set $savedVol 2>/dev/null || ")
+                        append("media volume --stream 0 --set $savedVol 2>/dev/null); ")
+                    }
+                    savedSys.forEach { (key, value) ->
+                        append("settings put system $key $value 2>/dev/null; ")
+                    }
+                }
+                if (cmd.isNotBlank()) {
                     ProcessBuilder("su", "-c", cmd).start().waitFor()
                 }
             }
         }
         savedVoiceCallVolume = null
         savedMicMuteState = null
+        savedVoiceSystemSettings = emptyMap()
         hardwareAudioSilenced = false
     }
 
@@ -918,6 +950,7 @@ class GatewayForegroundService : Service() {
             audioHalStatus = s.audioHalStatus,
             audioDiagnostic = s.audioDiagnostic,
             localIp = s.localIp,
+            knownAddresses = resolveAllLocalIpv4Addresses(),
             connectedTerminals = s.connectedTerminals,
             state = s.callState.name,
             activeNumber = s.activeNumber
@@ -927,6 +960,30 @@ class GatewayForegroundService : Service() {
     private fun broadcastHostStatus() {
         if (authenticatedClients.isEmpty()) return
         broadcastSignaling(buildHostStatusEnvelope())
+    }
+
+    private fun resolveAllLocalIpv4Addresses(): List<String> {
+        return runCatching {
+            val found = linkedSetOf<String>()
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { !it.isLoopback && it.isUp }
+                .forEach { nif ->
+                    nif.inetAddresses.toList().forEach { addr ->
+                        if (!addr.isLoopbackAddress && addr is Inet4Address) {
+                            addr.hostAddress?.takeIf { it.isNotBlank() && it != "127.0.0.1" }?.let { found.add(it) }
+                        }
+                    }
+                }
+            // Prefer Tailscale/VPN 100.x.x.x addresses first so Actor remembers cross-network address
+            found.sortedBy { ip ->
+                when {
+                    ip.startsWith("100.") -> 0
+                    ip.startsWith("192.168.") -> 1
+                    ip.startsWith("10.") -> 2
+                    else -> 3
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun resolveLocalIpv4Address(): String {

@@ -1379,9 +1379,37 @@ struct IosSettingsView: View {
                     ))
                 }
 
+                Section(header: Text("Remembered Device & Config"), footer: Text("Both phones automatically save every Wi-Fi, Hotspot, and VPN (Tailscale) address once connected. For separate mobile/Wi-Fi networks, install free Tailscale on both phones once — their 100.x.x.x address is remembered forever for instant reconnect.")) {
+                    LabeledContent("Paired Device", value: client.peerDeviceName)
+                    if !client.knownHostAddresses.isEmpty {
+                        ForEach(client.knownHostAddresses, id: \.self) { addr in
+                            Text(addr)
+                                .font(.caption.monospaced())
+                                .foregroundColor(.secondary)
+                        }
+                    } else {
+                        Text("No saved addresses yet — connect once to remember automatically.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Button("Copy Saved Peer Config") {
+                        UIPasteboard.general.string = client.exportPeerConfigJson()
+                        client.configStatusMessage = "Copied config to clipboard."
+                    }
+                    Button("Import Peer Config from Clipboard") {
+                        let pasted = UIPasteboard.general.string ?? ""
+                        client.importPeerConfigJson(pasted)
+                    }
+                    if let note = client.configStatusMessage {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundColor(.green)
+                    }
+                }
+
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.6.1")
+                    LabeledContent("Version", value: "1.6.2")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

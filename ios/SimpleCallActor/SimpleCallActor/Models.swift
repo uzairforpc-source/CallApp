@@ -89,6 +89,14 @@ struct UssdSessionState: Equatable {
     var canCancel: Bool = false
 }
 
+struct SavedPeerConfig: Codable, Equatable {
+    var deviceId: String
+    var deviceName: String
+    var authToken: String
+    var knownAddresses: [String]
+    var remoteHost: String
+}
+
 struct SignalingEnvelope: Codable {
     var type: String
     var protocolVersion: Int? = ActorConstants.protocolVersion
@@ -134,6 +142,7 @@ struct SignalingEnvelope: Codable {
     var audioHalStatus: String? = nil
     var audioDiagnostic: String? = nil
     var localIp: String? = nil
+    var knownAddresses: [String]? = nil
     var connectedTerminals: Int? = nil
     var activeNumber: String? = nil
 }

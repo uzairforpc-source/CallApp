@@ -202,6 +202,7 @@ data class SignalingEnvelope(
     val audioHalStatus: String? = null,
     val audioDiagnostic: String? = null,
     val localIp: String? = null,
+    val knownAddresses: List<String>? = null,
     val connectedTerminals: Int? = null,
     val activeNumber: String? = null
 )

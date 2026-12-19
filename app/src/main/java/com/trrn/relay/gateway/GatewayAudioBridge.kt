@@ -19,7 +19,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class AudioCapabilityReport(
     val rootBinaryPresent: Boolean,
@@ -31,11 +34,10 @@ data class AudioCapabilityReport(
 )
 
 /**
- * Gateway-side cellular audio bridge mirroring Trrn's privileged audio approach:
- * - Captures cellular downlink/call audio using VOICE_CALL with VOICE_DOWNLINK fallback.
- * - Injects remote Terminal microphone PCM via AudioTrack routed to AudioDeviceInfo.TYPE_TELEPHONY
- *   when exposed by the device audio HAL.
- * - Explicitly surfaces HAL/root capability diagnostics when unsupported.
+ * Gateway-side cellular audio bridge with bounded jitter smoothing:
+ * - Captures cellular downlink/ringback audio using VOICE_CALL with VOICE_DOWNLINK fallback.
+ * - Buffers incoming Actor mic PCM through a small jitter queue (2-frame pre-buffer, max 12 frames)
+ *   and writes full frames cleanly to TYPE_TELEPHONY so audio never jerks or clips mid-word.
  */
 class GatewayAudioBridge(
     private val context: Context,
@@ -44,8 +46,12 @@ class GatewayAudioBridge(
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val running = AtomicBoolean(false)
     private var captureJob: Job? = null
+    private var playbackJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
+    private val uplinkQueue = ArrayBlockingQueue<ByteArray>(12) // Max ~240ms jitter cap
+    private val txFrameCount = AtomicLong(0)
+    private val rxFrameCount = AtomicLong(0)
 
     fun inspectCapabilities(): AudioCapabilityReport {
         val hasCapture = ContextCompat.checkSelfPermission(
@@ -107,12 +113,12 @@ class GatewayAudioBridge(
             return report
         }
 
-        // 1. Setup low-latency AudioTrack routed to TYPE_TELEPHONY for uplink injection
+        // 1. Setup jitter-tolerant AudioTrack routed to TYPE_TELEPHONY for smooth uplink injection (120ms buffer)
         val minTrackBuf = AudioTrack.getMinBufferSize(
             TrrnConstants.SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 2)
+        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 6)
 
         if (report.telephonyOutputDevice != null) {
             val track = AudioTrack.Builder()
@@ -138,7 +144,7 @@ class GatewayAudioBridge(
             if (!routed) {
                 onDiagnostic("WARN: AudioTrack.setPreferredDevice(TYPE_TELEPHONY) returned false on this HAL.")
             } else {
-                onDiagnostic("Low-latency AudioTrack routed to TYPE_TELEPHONY (${report.telephonyOutputDevice.id}).")
+                onDiagnostic("AudioTrack routed to TYPE_TELEPHONY (${report.telephonyOutputDevice.id}, buf=${minTrackBuf}B).")
             }
             track.play()
             audioTrack = track
@@ -146,12 +152,12 @@ class GatewayAudioBridge(
             onDiagnostic("WARN: Skipping TYPE_TELEPHONY AudioTrack injection; HAL does not expose telephony output sink.")
         }
 
-        // 2. Setup AudioRecord for VOICE_CALL -> VOICE_DOWNLINK fallback
+        // 2. Setup AudioRecord for VOICE_CALL -> VOICE_DOWNLINK fallback (80ms buffer)
         val minRecBuf = AudioRecord.getMinBufferSize(
             TrrnConstants.SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 2)
+        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 4)
 
         val candidateSources = listOf(
             MediaRecorder.AudioSource.VOICE_CALL,
@@ -189,6 +195,7 @@ class GatewayAudioBridge(
         }
 
         audioRecord = initializedRecord
+        uplinkQueue.clear()
         running.set(true)
         initializedRecord.startRecording()
 
@@ -207,24 +214,45 @@ class GatewayAudioBridge(
             }
         }
 
+        // Dedicated jitter-smoothed uplink writer (pre-buffers 2 frames = 40ms before writing full frames)
+        val activeTrack = audioTrack
+        if (activeTrack != null) {
+            playbackJob = scope.launch(Dispatchers.IO) {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                var primed = false
+                while (isActive && running.get()) {
+                    if (!primed && uplinkQueue.size < 2) {
+                        kotlinx.coroutines.delay(15L)
+                        continue
+                    }
+                    primed = true
+                    val next = uplinkQueue.poll(60L, TimeUnit.MILLISECONDS)
+                    if (next != null) {
+                        runCatching {
+                            activeTrack.write(next, 0, next.size, AudioTrack.WRITE_BLOCKING)
+                        }
+                    } else {
+                        primed = false
+                    }
+                }
+            }
+        }
+
         return report
     }
-
-    private val txFrameCount = java.util.concurrent.atomic.AtomicLong(0)
-    private val rxFrameCount = java.util.concurrent.atomic.AtomicLong(0)
 
     fun isCapturing(): Boolean = running.get() && captureJob?.isActive == true
 
     fun writeRemoteUplinkPcm(pcmFrame: ByteArray) {
-        if (!running.get()) return
-        val track = audioTrack ?: return
+        if (!running.get() || audioTrack == null) return
         val n = rxFrameCount.incrementAndGet()
         if (n == 1L) {
             onDiagnostic("Receiving Actor mic audio over UDP.")
         }
-        // Non-blocking write prevents stale packets from stalling the UDP receive loop and piling up delay
-        runCatching {
-            track.write(pcmFrame, 0, pcmFrame.size, AudioTrack.WRITE_NON_BLOCKING)
+        // Keep queue bounded without stalling the UDP receive thread
+        if (!uplinkQueue.offer(pcmFrame)) {
+            uplinkQueue.poll()
+            uplinkQueue.offer(pcmFrame)
         }
     }
 
@@ -232,8 +260,11 @@ class GatewayAudioBridge(
         running.set(false)
         txFrameCount.set(0)
         rxFrameCount.set(0)
+        uplinkQueue.clear()
         captureJob?.cancel()
         captureJob = null
+        playbackJob?.cancel()
+        playbackJob = null
         runCatching {
             audioRecord?.stop()
             audioRecord?.release()

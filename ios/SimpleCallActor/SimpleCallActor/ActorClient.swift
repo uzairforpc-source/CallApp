@@ -43,6 +43,10 @@ final class ActorClient: ObservableObject {
     @Published var discoveredHostIp: String? = nil
     @Published var manualHostIp: String = ""
     @Published var remoteHostAddress: String = ""
+    @Published var knownHostAddresses: [String] = []
+    @Published var peerDeviceName: String = "Actual Phone"
+    @Published var peerDeviceId: String = ""
+    @Published var configStatusMessage: String? = nil
 
     var isInCall: Bool {
         callState == .dialing || callState == .ringing || callState == .active
@@ -100,6 +104,9 @@ final class ActorClient: ObservableObject {
         static let btWakeEnabled = "actor_bt_wake_enabled"
         static let callKitEnabled = "actor_callkit_enabled"
         static let keepAliveWhileLocked = "actor_keep_alive_locked"
+        static let knownAddresses = "actor_known_addresses"
+        static let peerDeviceId = "actor_peer_device_id"
+        static let peerDeviceName = "actor_peer_device_name"
     }
 
     init() {
@@ -115,6 +122,9 @@ final class ActorClient: ObservableObject {
         self.discoveredHostIp = defaults.string(forKey: Keys.boundHostIp)
         self.remoteHostAddress = defaults.string(forKey: Keys.remoteHost) ?? ""
         self.manualHostIp = self.discoveredHostIp ?? ""
+        self.knownHostAddresses = defaults.stringArray(forKey: Keys.knownAddresses) ?? []
+        self.peerDeviceId = defaults.string(forKey: Keys.peerDeviceId) ?? ""
+        self.peerDeviceName = defaults.string(forKey: Keys.peerDeviceName) ?? "Actual Phone"
         self.selectedSimSlot = defaults.integer(forKey: Keys.simSlot)
         if defaults.object(forKey: Keys.aecEnabled) != nil {
             self.aecEnabled = defaults.bool(forKey: Keys.aecEnabled)
@@ -307,8 +317,81 @@ final class ActorClient: ObservableObject {
         remoteHostAddress = trimmed
         defaults.set(trimmed, forKey: Keys.remoteHost)
         if !trimmed.isEmpty {
+            rememberKnownAddresses([trimmed])
             startDiscovery()
         }
+    }
+
+    func rememberKnownAddresses(_ incoming: [String]) {
+        var combined = incoming + knownHostAddresses
+        var seen = Set<String>()
+        var cleaned: [String] = []
+        for raw in combined {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "127.0.0.1", trimmed != "0.0.0.0" else { continue }
+            if seen.insert(trimmed).inserted {
+                cleaned.append(trimmed)
+            }
+        }
+        // Keep Tailscale/VPN 100.x.x.x & remote wss:// URLs at the top, cap at 12 remembered addresses
+        cleaned.sort { a, b in
+            func rank(_ s: String) -> Int {
+                if s.hasPrefix("wss://") || s.hasPrefix("ws://") { return 0 }
+                if s.hasPrefix("100.") { return 1 }
+                if s.hasPrefix("192.168.") { return 2 }
+                if s.hasPrefix("10.") { return 3 }
+                return 4
+            }
+            return rank(a) < rank(b)
+        }
+        let capped = Array(cleaned.prefix(12))
+        if capped != knownHostAddresses {
+            knownHostAddresses = capped
+            defaults.set(capped, forKey: Keys.knownAddresses)
+        }
+    }
+
+    func exportPeerConfigJson() -> String {
+        let cfg = SavedPeerConfig(
+            deviceId: peerDeviceId,
+            deviceName: peerDeviceName,
+            authToken: defaults.string(forKey: Keys.boundToken) ?? "",
+            knownAddresses: knownHostAddresses,
+            remoteHost: remoteHostAddress
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(cfg), let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return ""
+    }
+
+    @discardableResult
+    func importPeerConfigJson(_ raw: String) -> Bool {
+        guard let data = raw.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+              let cfg = try? JSONDecoder().decode(SavedPeerConfig.self, from: data),
+              !cfg.authToken.isEmpty else {
+            configStatusMessage = "Invalid config text."
+            return false
+        }
+        defaults.set(cfg.authToken, forKey: Keys.boundToken)
+        defaults.set(true, forKey: Keys.isBound)
+        defaults.set(cfg.deviceId, forKey: Keys.peerDeviceId)
+        defaults.set(cfg.deviceName, forKey: Keys.peerDeviceName)
+        defaults.set(cfg.remoteHost, forKey: Keys.remoteHost)
+        self.isBound = true
+        self.peerDeviceId = cfg.deviceId
+        self.peerDeviceName = cfg.deviceName
+        self.remoteHostAddress = cfg.remoteHost
+        self.rememberKnownAddresses(cfg.knownAddresses + (cfg.remoteHost.isEmpty ? [] : [cfg.remoteHost]))
+        if let firstIp = knownHostAddresses.first {
+            self.discoveredHostIp = firstIp
+            defaults.set(firstIp, forKey: Keys.boundHostIp)
+        }
+        configStatusMessage = "Imported \(cfg.deviceName) (\(knownHostAddresses.count) saved addresses)."
+        startDiscovery()
+        return true
     }
 
     // MARK: - Contacts & Caller ID Lookup
@@ -621,6 +704,8 @@ final class ActorClient: ObservableObject {
         if !remote.isEmpty && !remote.hasPrefix("ws://") && !remote.hasPrefix("wss://") {
             candidates.append(remote)
         }
+        // Prioritize every remembered address (Tailscale 100.x.x.x, VPN, Wi-Fi, Hotspot) before subnet scan
+        candidates.append(contentsOf: knownHostAddresses.filter { !$0.hasPrefix("ws://") && !$0.hasPrefix("wss://") })
         if let saved = defaults.string(forKey: Keys.boundHostIp), !saved.isEmpty {
             candidates.append(saved)
         }
@@ -827,6 +912,18 @@ final class ActorClient: ObservableObject {
             }
 
         case "HOST_STATUS":
+            if let devId = env.deviceId, !devId.isEmpty {
+                peerDeviceId = devId
+                defaults.set(devId, forKey: Keys.peerDeviceId)
+            }
+            if let devName = env.deviceName, !devName.isEmpty {
+                peerDeviceName = devName
+                defaults.set(devName, forKey: Keys.peerDeviceName)
+            }
+            var discovered: [String] = env.knownAddresses ?? []
+            if let lip = env.localIp, !lip.isEmpty { discovered.append(lip) }
+            if let active = activeHostAddress, !active.isEmpty { discovered.append(active) }
+            rememberKnownAddresses(discovered)
             if let slots = env.simSlots, !slots.isEmpty {
                 self.simSlots = slots
                 if !slots.contains(where: { $0.slotIndex == selectedSimSlot && $0.ready }),
@@ -1700,8 +1797,11 @@ final class IosUdpAudioBridge {
     private var running = false
     private var micTapInstalled = false
     private var firstPacketReported = false
+    private var playbackPrimed = false
     private var queuedBuffers = 0
-    private let maxQueuedBuffers = 4 // Cap playback jitter queue at ~80ms so voice never lags behind
+    private let minPrebufferFrames = 3 // 60ms jitter cushion eliminates stuttering/jerking on Wi-Fi
+    private let maxQueuedBuffers = 8   // 160ms cap prevents latency drift during packet bursts
+    private var txResidualBuffer = Data() // Accumulates partial mic tap buffers so ZERO samples are dropped
     private let stateLock = NSLock()
     private let onFirstPacketReceived: (() -> Void)?
 
@@ -1792,11 +1892,11 @@ final class IosUdpAudioBridge {
         }
         connection.start(queue: .global(qos: .userInteractive))
 
-        // Always attach & start playback BEFORE mic input so downlink/ringback plays even if mic tap retries
+        // Always attach & start playback engine BEFORE mic input so downlink/ringback plays even if mic tap retries
+        // Player node begins playing inside receiveNextPacket once 3 frames (60ms) are pre-buffered
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: playbackFormat)
         try? engine.start()
-        playerNode.play()
         receiveNextPacket()
 
         // Send a few quick encrypted keepalive/silence packets so Android immediately learns this iPhone's UDP port
@@ -1892,7 +1992,9 @@ final class IosUdpAudioBridge {
         }
         running = false
         micTapInstalled = false
+        playbackPrimed = false
         queuedBuffers = 0
+        txResidualBuffer.removeAll(keepingCapacity: false)
         stateLock.unlock()
         engine.inputNode.removeTap(onBus: 0)
         playerNode.stop()
@@ -1902,15 +2004,19 @@ final class IosUdpAudioBridge {
     }
 
     private func sendPcmData(_ data: Data) {
-        var offset = 0
-        while offset + ActorConstants.pcmBytesPerFrame <= data.count {
-            let chunk = data.subdata(in: offset..<offset + ActorConstants.pcmBytesPerFrame)
-            offset += ActorConstants.pcmBytesPerFrame
-            stateLock.lock()
+        var chunksToSend: [(UInt32, Data)] = []
+        stateLock.lock()
+        txResidualBuffer.append(data)
+        while txResidualBuffer.count >= ActorConstants.pcmBytesPerFrame {
+            let chunk = txResidualBuffer.prefix(ActorConstants.pcmBytesPerFrame)
+            chunksToSend.append((txSeq &+ 1, Data(chunk)))
             txSeq &+= 1
-            let seq = txSeq
-            stateLock.unlock()
-            let ts = UInt32(truncatingIfNeeded: UInt64(Date().timeIntervalSince1970 * 1000))
+            txResidualBuffer.removeFirst(ActorConstants.pcmBytesPerFrame)
+        }
+        stateLock.unlock()
+
+        let ts = UInt32(truncatingIfNeeded: UInt64(Date().timeIntervalSince1970 * 1000))
+        for (seq, chunk) in chunksToSend {
             if let packet = cipher.encryptFrame(pcmPayload: chunk, sequence: seq, timestampMs: ts) {
                 connection.send(content: packet, completion: .contentProcessed { _ in })
             }
@@ -1940,7 +2046,6 @@ final class IosUdpAudioBridge {
                 if reportFirst {
                     self.onFirstPacketReceived?()
                 }
-                // Drop excess queued packets so voice stays real-time with minimal delay
                 if backlog < self.maxQueuedBuffers {
                     let sampleCount = pcm.count / 2
                     if let buffer = AVAudioPCMBuffer(pcmFormat: self.playbackFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
@@ -1955,14 +2060,13 @@ final class IosUdpAudioBridge {
                                 dst[i] = Float(sample) / 32768.0
                             }
                         }
-                        if !self.engine.isRunning {
-                            try? self.engine.start()
-                        }
-                        if !self.playerNode.isPlaying {
-                            self.playerNode.play()
-                        }
+                        var shouldStartPlay = false
                         self.stateLock.lock()
                         self.queuedBuffers += 1
+                        if !self.playbackPrimed && self.queuedBuffers >= self.minPrebufferFrames {
+                            self.playbackPrimed = true
+                            shouldStartPlay = true
+                        }
                         self.stateLock.unlock()
                         self.playerNode.scheduleBuffer(buffer) { [weak self] in
                             guard let self else { return }
@@ -1970,7 +2074,13 @@ final class IosUdpAudioBridge {
                             if self.queuedBuffers > 0 {
                                 self.queuedBuffers -= 1
                             }
+                            if self.queuedBuffers == 0 {
+                                self.playbackPrimed = false
+                            }
                             self.stateLock.unlock()
+                        }
+                        if shouldStartPlay && !self.playerNode.isPlaying {
+                            self.playerNode.play()
                         }
                     }
                 }
@@ -1986,7 +2096,7 @@ final class IosUdpAudioBridge {
             : [.allowBluetooth, .allowBluetoothA2DP]
         try? session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
         try? session.setPreferredSampleRate(ActorConstants.sampleRate)
-        try? session.setPreferredIOBufferDuration(0.015)
+        try? session.setPreferredIOBufferDuration(0.02)
         try? session.setActive(true)
         try? session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
     }
