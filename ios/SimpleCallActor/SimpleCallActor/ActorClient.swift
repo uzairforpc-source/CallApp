@@ -21,6 +21,7 @@ final class ActorClient: ObservableObject {
     @Published var muted: Bool = false
     @Published var speakerOn: Bool = false
     @Published var aecEnabled: Bool = true
+    @Published var audioStatusNote: String? = nil
     @Published var ussdSession: UssdSessionState? = nil
 
     @Published var simSlots: [SimSlotInfo] = SimSlotInfo.defaults
@@ -192,7 +193,8 @@ final class ActorClient: ObservableObject {
         }
         callKit.onAudioSessionActivated = { [weak self] in
             BackgroundKeepAlive.shared.pauseForCall()
-            guard let self, self.callState == .active else { return }
+            guard let self, self.callState == .dialing || self.callState == .active else { return }
+            self.audioBridge?.ensureEngineRunning(speakerOn: self.speakerOn)
             self.audioBridge?.setMuted(self.muted)
         }
         callKit.onAudioSessionDeactivated = { [weak self] in
@@ -925,6 +927,7 @@ final class ActorClient: ObservableObject {
                 stopCallTimer()
                 audioBridge?.stop()
                 audioBridge = nil
+                audioStatusNote = nil
                 muted = false
                 speakerOn = false
                 callDurationSec = 0
@@ -985,8 +988,23 @@ final class ActorClient: ObservableObject {
             }
 
         case "AUDIO_START":
+            if let hal = env.audioHalStatus {
+                switch hal {
+                case "NO_ROOT_PRIVILEGE":
+                    audioStatusNote = "Install & reboot Magisk Audio Helper on Actual phone for voice."
+                case "UNSUPPORTED_VOICE_CALL_SOURCE":
+                    audioStatusNote = "Actual phone ROM blocked call audio capture."
+                case "UNSUPPORTED_TELEPHONY_SINK":
+                    audioStatusNote = "Listening enabled (ROM lacks mic uplink sink)."
+                default:
+                    audioStatusNote = "Connecting voice audio..."
+                }
+            } else {
+                audioStatusNote = "Connecting voice audio..."
+            }
+            let targetIp = discoveredHostIp ?? activeHostAddress
             if let token = activeSessionToken,
-               let ip = discoveredHostIp,
+               let ip = targetIp,
                !ip.hasPrefix("ws://") && !ip.hasPrefix("wss://") {
                 let udpPort = UInt16(env.udpPort ?? Int(ActorConstants.udpPort))
                 audioBridge?.stop()
@@ -996,7 +1014,16 @@ final class ActorClient: ObservableObject {
                     sessionToken: token,
                     speakerOn: speakerOn,
                     muted: muted,
-                    aecEnabled: aecEnabled
+                    aecEnabled: aecEnabled,
+                    onFirstPacketReceived: { [weak self] in
+                        Task { @MainActor in
+                            if self?.callState == .dialing {
+                                self?.audioStatusNote = "Live ringback audio"
+                            } else {
+                                self?.audioStatusNote = nil
+                            }
+                        }
+                    }
                 )
                 self.audioBridge = bridge
                 bridge.start()
@@ -1005,6 +1032,7 @@ final class ActorClient: ObservableObject {
         case "AUDIO_STOP":
             audioBridge?.stop()
             audioBridge = nil
+            audioStatusNote = nil
 
         case "CONTACTS_DATA":
             let incoming = env.contacts ?? []
@@ -1661,24 +1689,43 @@ final class IosUdpAudioBridge {
     private let cipher: UdpAudioCipher
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
-    private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: ActorConstants.sampleRate, channels: 1, interleaved: true)!
+    // Wire format for network packets (16kHz mono Int16 PCM)
+    private let wirePcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: ActorConstants.sampleRate, channels: 1, interleaved: true)!
+    // Standard Float32 format for AVAudioPlayerNode -> mainMixerNode (reliable on every iPhone route)
+    private let playbackFormat = AVAudioFormat(standardFormatWithSampleRate: ActorConstants.sampleRate, channels: 1)!
     private var txSeq: UInt32 = 0
     private var isMuted: Bool
     private var isAecEnabled: Bool
+    private var isSpeakerOn: Bool
     private var running = false
+    private var micTapInstalled = false
+    private var firstPacketReported = false
     private var queuedBuffers = 0
     private let maxQueuedBuffers = 4 // Cap playback jitter queue at ~80ms so voice never lags behind
     private let stateLock = NSLock()
+    private let onFirstPacketReceived: (() -> Void)?
 
-    init(hostIp: String, port: UInt16, sessionToken: String, speakerOn: Bool, muted: Bool, aecEnabled: Bool) {
+    init(
+        hostIp: String,
+        port: UInt16,
+        sessionToken: String,
+        speakerOn: Bool,
+        muted: Bool,
+        aecEnabled: Bool,
+        onFirstPacketReceived: (() -> Void)? = nil
+    ) {
+        let params = NWParameters.udp
+        params.allowLocalEndpointReuse = true
         self.connection = NWConnection(
             host: NWEndpoint.Host(hostIp),
             port: NWEndpoint.Port(rawValue: port) ?? .any,
-            using: .udp
+            using: params
         )
         self.cipher = UdpAudioCipher(authToken: sessionToken)
         self.isMuted = muted
         self.isAecEnabled = aecEnabled
+        self.isSpeakerOn = speakerOn
+        self.onFirstPacketReceived = onFirstPacketReceived
         configureAudioSession(speakerOn: speakerOn)
     }
 
@@ -1699,8 +1746,29 @@ final class IosUdpAudioBridge {
     }
 
     func setSpeaker(_ speakerOn: Bool) {
+        stateLock.lock()
+        self.isSpeakerOn = speakerOn
+        stateLock.unlock()
         let session = AVAudioSession.sharedInstance()
         try? session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+    }
+
+    /// Re-activates engine after CallKit finishes activating its managed AVAudioSession.
+    func ensureEngineRunning(speakerOn: Bool) {
+        stateLock.lock()
+        let active = running
+        self.isSpeakerOn = speakerOn
+        stateLock.unlock()
+        guard active else { return }
+        configureAudioSession(speakerOn: speakerOn)
+        if !engine.isRunning {
+            try? engine.start()
+        }
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+        installMicTapIfReady(attempt: 0)
+        sendSilenceKick()
     }
 
     func start() {
@@ -1711,26 +1779,78 @@ final class IosUdpAudioBridge {
         }
         running = true
         queuedBuffers = 0
-        let aec = isAecEnabled
+        firstPacketReported = false
+        let speaker = isSpeakerOn
         stateLock.unlock()
+
+        configureAudioSession(speakerOn: speaker)
+
+        connection.stateUpdateHandler = { [weak self] state in
+            if case .ready = state {
+                self?.sendSilenceKick()
+            }
+        }
         connection.start(queue: .global(qos: .userInteractive))
 
+        // Always attach & start playback BEFORE mic input so downlink/ringback plays even if mic tap retries
         engine.attach(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: pcmFormat)
+        engine.connect(playerNode, to: engine.mainMixerNode, format: playbackFormat)
+        try? engine.start()
+        playerNode.play()
+        receiveNextPacket()
+
+        // Send a few quick encrypted keepalive/silence packets so Android immediately learns this iPhone's UDP port
+        sendSilenceKick()
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.sendSilenceKick()
+        }
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.sendSilenceKick()
+        }
+
+        // Attach microphone tap non-blockingly with short retry if input format isn't ready yet
+        installMicTapIfReady(attempt: 0)
+    }
+
+    private func installMicTapIfReady(attempt: Int) {
+        stateLock.lock()
+        let active = running
+        let alreadyInstalled = micTapInstalled
+        let aec = isAecEnabled
+        stateLock.unlock()
+        guard active, !alreadyInstalled else { return }
 
         let input = engine.inputNode
         try? input.setVoiceProcessingEnabled(aec)
         let inputFormat = input.outputFormat(forBus: 0)
-        guard let converter = AVAudioConverter(from: inputFormat, to: pcmFormat) else { return }
+        guard inputFormat.sampleRate > 0,
+              inputFormat.channelCount > 0,
+              let converter = AVAudioConverter(from: inputFormat, to: wirePcmFormat) else {
+            if attempt < 4 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.installMicTapIfReady(attempt: attempt + 1)
+                }
+            }
+            return
+        }
 
+        stateLock.lock()
+        if !running || micTapInstalled {
+            stateLock.unlock()
+            return
+        }
+        micTapInstalled = true
+        stateLock.unlock()
+
+        input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 512, format: inputFormat) { [weak self] buffer, _ in
             guard let self else { return }
             self.stateLock.lock()
-            let active = self.running && !self.isMuted
+            let shouldSend = self.running && !self.isMuted
             self.stateLock.unlock()
-            guard active else { return }
+            guard shouldSend else { return }
             let frameCapacity = AVAudioFrameCount(Double(buffer.frameLength) * (ActorConstants.sampleRate / inputFormat.sampleRate)) + 16
-            guard let converted = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: frameCapacity) else { return }
+            guard let converted = AVAudioPCMBuffer(pcmFormat: self.wirePcmFormat, frameCapacity: frameCapacity) else { return }
             var error: NSError?
             var consumed = false
             converter.convert(to: converted, error: &error) { _, outStatus in
@@ -1747,9 +1867,21 @@ final class IosUdpAudioBridge {
             self.sendPcmData(data)
         }
 
-        try? engine.start()
-        playerNode.play()
-        receiveNextPacket()
+        if !engine.isRunning {
+            try? engine.start()
+        }
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+    }
+
+    private func sendSilenceKick() {
+        stateLock.lock()
+        let active = running
+        stateLock.unlock()
+        guard active else { return }
+        let silence = Data(repeating: 0, count: ActorConstants.pcmBytesPerFrame)
+        sendPcmData(silence)
     }
 
     func stop() {
@@ -1759,6 +1891,7 @@ final class IosUdpAudioBridge {
             return
         }
         running = false
+        micTapInstalled = false
         queuedBuffers = 0
         stateLock.unlock()
         engine.inputNode.removeTap(onBus: 0)
@@ -1796,19 +1929,37 @@ final class IosUdpAudioBridge {
             self.stateLock.unlock()
             guard stillActive else { return }
             if let data, let (_, pcm) = self.cipher.decryptFrame(data), pcm.count >= 2 {
+                var reportFirst = false
                 self.stateLock.lock()
+                if !self.firstPacketReported {
+                    self.firstPacketReported = true
+                    reportFirst = true
+                }
                 let backlog = self.queuedBuffers
                 self.stateLock.unlock()
+                if reportFirst {
+                    self.onFirstPacketReceived?()
+                }
                 // Drop excess queued packets so voice stays real-time with minimal delay
                 if backlog < self.maxQueuedBuffers {
                     let sampleCount = pcm.count / 2
-                    if let buffer = AVAudioPCMBuffer(pcmFormat: self.pcmFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
-                       let ch = buffer.int16ChannelData {
+                    if let buffer = AVAudioPCMBuffer(pcmFormat: self.playbackFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
+                       let floatChannel = buffer.floatChannelData {
                         buffer.frameLength = AVAudioFrameCount(sampleCount)
+                        let dst = floatChannel[0]
                         pcm.withUnsafeBytes { rawPtr in
-                            if let base = rawPtr.baseAddress {
-                                memcpy(ch[0], base, sampleCount * 2)
+                            for i in 0..<sampleCount {
+                                let lo = UInt16(rawPtr[i * 2])
+                                let hi = UInt16(rawPtr[i * 2 + 1]) << 8
+                                let sample = Int16(bitPattern: lo | hi)
+                                dst[i] = Float(sample) / 32768.0
                             }
+                        }
+                        if !self.engine.isRunning {
+                            try? self.engine.start()
+                        }
+                        if !self.playerNode.isPlaying {
+                            self.playerNode.play()
                         }
                         self.stateLock.lock()
                         self.queuedBuffers += 1

@@ -198,6 +198,10 @@ class GatewayAudioBridge(
             while (isActive && running.get()) {
                 val read = initializedRecord.read(frame, 0, frame.size)
                 if (read == frame.size) {
+                    val n = txFrameCount.incrementAndGet()
+                    if (n == 1L) {
+                        onDiagnostic("Capturing cellular call/ringback audio — streaming to Actor phone.")
+                    }
                     onCapturedPcmFrame(frame.copyOf())
                 }
             }
@@ -206,9 +210,18 @@ class GatewayAudioBridge(
         return report
     }
 
+    private val txFrameCount = java.util.concurrent.atomic.AtomicLong(0)
+    private val rxFrameCount = java.util.concurrent.atomic.AtomicLong(0)
+
+    fun isCapturing(): Boolean = running.get() && captureJob?.isActive == true
+
     fun writeRemoteUplinkPcm(pcmFrame: ByteArray) {
         if (!running.get()) return
         val track = audioTrack ?: return
+        val n = rxFrameCount.incrementAndGet()
+        if (n == 1L) {
+            onDiagnostic("Receiving Actor mic audio over UDP.")
+        }
         // Non-blocking write prevents stale packets from stalling the UDP receive loop and piling up delay
         runCatching {
             track.write(pcmFrame, 0, pcmFrame.size, AudioTrack.WRITE_NON_BLOCKING)
@@ -217,6 +230,8 @@ class GatewayAudioBridge(
 
     fun stopBridge() {
         running.set(false)
+        txFrameCount.set(0)
+        rxFrameCount.set(0)
         captureJob?.cancel()
         captureJob = null
         runCatching {

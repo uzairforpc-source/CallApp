@@ -646,6 +646,18 @@ struct IosInCallScreen: View {
                     Text(statusText)
                         .font(.system(size: 18, weight: .medium, design: .rounded))
                         .foregroundColor(.white.opacity(0.82))
+
+                    if let audioNote = client.audioStatusNote, !audioNote.isEmpty {
+                        Text(audioNote)
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.white.opacity(0.78))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+                            .padding(.top, 4)
+                    }
                 }
                 .padding(.top, 58)
                 .padding(.horizontal, 24)
@@ -1369,7 +1381,7 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.6.0")
+                    LabeledContent("Version", value: "1.6.1")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

@@ -510,6 +510,7 @@ class GatewayForegroundService : Service() {
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = false
             TelecomStateRegistry.setSpeaker(false)
+            runCatching { am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0) }
             val minVol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 am.getStreamMinVolume(AudioManager.STREAM_VOICE_CALL)
             } else {
@@ -520,26 +521,71 @@ class GatewayForegroundService : Service() {
             am.isMicrophoneMute = true
             TelecomStateRegistry.setMuted(true)
         }
+        // Reinforce earpiece mute via root shell since many Android ROMs clamp normal STREAM_VOICE_CALL to 1
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                val cmd = "(cmd media_session volume --stream 0 --set 0 2>/dev/null || media volume --stream 0 --set 0 2>/dev/null)"
+                ProcessBuilder("su", "-c", cmd).start().waitFor()
+            }
+        }
     }
 
     private fun restoreNormalAudioMode() {
         if (!hardwareAudioSilenced) return
         val am = getSystemService(AudioManager::class.java) ?: return
+        val savedVol = savedVoiceCallVolume
+        val savedMute = savedMicMuteState
         runCatching {
-            savedVoiceCallVolume?.let { vol ->
+            runCatching { am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_UNMUTE, 0) }
+            savedVol?.let { vol ->
                 runCatching { am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, vol, 0) }
             }
-            savedMicMuteState?.let { wasMuted ->
-                runCatching { am.isMicrophoneMute = wasMuted }
-                TelecomStateRegistry.setMuted(wasMuted)
-            } ?: run {
-                runCatching { am.isMicrophoneMute = false }
-                TelecomStateRegistry.setMuted(false)
+            val wasMuted = savedMute ?: false
+            runCatching { am.isMicrophoneMute = wasMuted }
+            TelecomStateRegistry.setMuted(wasMuted)
+        }
+        if (savedVol != null) {
+            serviceScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val cmd = "(cmd media_session volume --stream 0 --set $savedVol 2>/dev/null || media volume --stream 0 --set $savedVol 2>/dev/null)"
+                    ProcessBuilder("su", "-c", cmd).start().waitFor()
+                }
             }
         }
         savedVoiceCallVolume = null
         savedMicMuteState = null
         hardwareAudioSilenced = false
+    }
+
+    private fun ensureRelayAudioStarted(forceRestart: Boolean = false) {
+        if (!forceRestart && audioBridge.isCapturing()) {
+            return
+        }
+        val report = audioBridge.startBridge(serviceScope) { pcmFrame ->
+            val target = lastTerminalUdpAddress ?: return@startBridge
+            val encrypted = udpCipher?.encryptFrame(
+                pcmFrame,
+                udpSequence.incrementAndGet(),
+                (System.currentTimeMillis() and 0x7FFFFFFFL).toInt()
+            ) ?: return@startBridge
+            runCatching {
+                udpSocket?.send(DatagramPacket(encrypted, encrypted.size, target))
+            }
+        }
+        // Re-apply silence after AudioTrack/AudioRecord open in case the ROM resets call volume
+        engageSilentRelayAudioMode()
+        broadcastSignaling(
+            SignalingEnvelope(
+                type = "AUDIO_START",
+                udpPort = TrrnConstants.UDP_PORT,
+                sampleRate = TrrnConstants.SAMPLE_RATE_HZ,
+                channels = TrrnConstants.CHANNELS,
+                frameDurationMs = TrrnConstants.FRAME_DURATION_MS,
+                encrypted = true,
+                audioHalStatus = report.halStatus.name,
+                audioDiagnostic = report.diagnosticMessage
+            )
+        )
     }
 
     private fun registerMdnsService(ip: String, deviceId: String, carrier: String, halStatus: String) {
@@ -620,31 +666,11 @@ class GatewayForegroundService : Service() {
 
                 if (callState == CallState.DIALING) {
                     engageSilentRelayAudioMode()
+                    // Stream live carrier ringback tone to Actor iPhone right away while dialing
+                    ensureRelayAudioStarted()
                 } else if (callState == CallState.ACTIVE) {
                     engageSilentRelayAudioMode()
-                    val report = audioBridge.startBridge(serviceScope) { pcmFrame ->
-                        val target = lastTerminalUdpAddress ?: return@startBridge
-                        val encrypted = udpCipher?.encryptFrame(
-                            pcmFrame,
-                            udpSequence.incrementAndGet(),
-                            (System.currentTimeMillis() and 0x7FFFFFFFL).toInt()
-                        ) ?: return@startBridge
-                        runCatching {
-                            udpSocket?.send(DatagramPacket(encrypted, encrypted.size, target))
-                        }
-                    }
-                    broadcastSignaling(
-                        SignalingEnvelope(
-                            type = "AUDIO_START",
-                            udpPort = TrrnConstants.UDP_PORT,
-                            sampleRate = TrrnConstants.SAMPLE_RATE_HZ,
-                            channels = TrrnConstants.CHANNELS,
-                            frameDurationMs = TrrnConstants.FRAME_DURATION_MS,
-                            encrypted = true,
-                            audioHalStatus = report.halStatus.name,
-                            audioDiagnostic = report.diagnosticMessage
-                        )
-                    )
+                    ensureRelayAudioStarted()
                 } else if (callState == CallState.ENDED || callState == CallState.FAILED || callState == CallState.IDLE) {
                     if (callState == CallState.ENDED || callState == CallState.FAILED) {
                         lastCallEndedAtMs = System.currentTimeMillis()
@@ -1073,6 +1099,13 @@ class GatewayForegroundService : Service() {
                         authenticatedClients[conn] = clientId
                         TelecomStateRegistry.isActorConnected = true
                         prefs.setGatewayBound(true)
+                        // Pre-seed UDP target from authenticated WebSocket peer IP so Android immediately
+                        // streams downlink/ringback audio without waiting for Actor's first mic packet
+                        runCatching {
+                            conn.remoteSocketAddress?.address?.let { peerAddr ->
+                                lastTerminalUdpAddress = InetSocketAddress(peerAddr, TrrnConstants.UDP_PORT)
+                            }
+                        }
                         _state.value = _state.value.copy(
                             isBoundToActor = true,
                             connectedTerminals = authenticatedClients.size,
@@ -1105,6 +1138,10 @@ class GatewayForegroundService : Service() {
                                     )
                                 )
                             )
+                            if (liveState == CallState.DIALING || liveState == CallState.ACTIVE) {
+                                engageSilentRelayAudioMode()
+                                ensureRelayAudioStarted(forceRestart = !audioBridge.isCapturing())
+                            }
                         }
                         startBluetoothWake()
                         serviceScope.launch {
