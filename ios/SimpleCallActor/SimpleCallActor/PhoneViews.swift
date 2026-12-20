@@ -88,12 +88,46 @@ struct ActorRootView: View {
                 }
             }
 
+            if client.isBound && !client.isInCall && !client.isIncomingRinging,
+               let bubble = client.activeReplyBubble {
+                VStack {
+                    IosReplyBubbleOverlay(
+                        bubble: bubble,
+                        onExpandReply: {
+                            client.pauseReplyBubbleAutoDismiss()
+                        },
+                        onSendReply: { text in
+                            client.sendQuickReply(bubble: bubble, text: text)
+                        },
+                        onOpenThread: {
+                            let target = bubble.address
+                            client.dismissReplyBubble()
+                            selectedTab = 3
+                            client.requestedThreadAddress = target
+                        },
+                        onCopyOtp: { code in
+                            client.copyOtp(code)
+                        },
+                        onDismiss: {
+                            client.dismissReplyBubble()
+                        }
+                    )
+                    .id(bubble.id)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(20)
+            }
+
             if let ussd = client.ussdSession {
                 IosUssdOverlay(session: ussd) {
                     client.dismissUssdDialog()
                 }
             }
         }
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: client.activeReplyBubble?.id)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background((client.isInCall ? Color(red: 0.07, green: 0.11, blue: 0.18) : Color.white).ignoresSafeArea())
         .onChange(of: client.callState) { next in
@@ -101,6 +135,146 @@ struct ActorRootView: View {
                 dialNumber = ""
             }
         }
+    }
+}
+
+struct IosReplyBubbleOverlay: View {
+    let bubble: IncomingReplyBubble
+    let onExpandReply: () -> Void
+    let onSendReply: (String) -> Void
+    let onOpenThread: () -> Void
+    let onCopyOtp: (String) -> Void
+    let onDismiss: () -> Void
+
+    @State private var isReplying = false
+    @State private var draft = ""
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(
+                        LinearGradient(
+                            colors: bubble.otpCode != nil
+                                ? [Color(red: 0.05, green: 0.56, blue: 0.34), Color(red: 0.02, green: 0.38, blue: 0.24)]
+                                : [Color(red: 0.30, green: 0.87, blue: 0.44), Color(red: 0.12, green: 0.72, blue: 0.30)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 40, height: 40)
+                    .overlay(
+                        Image(systemName: bubble.otpCode != nil ? "lock.shield.fill" : "message.fill")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(.white)
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(bubble.otpBrand ?? bubble.senderDisplay)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                        Text("SIM \(bubble.simSlot + 1)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(.secondary)
+                    }
+                    Text(bubble.body)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption.bold())
+                        .foregroundColor(.secondary)
+                        .padding(6)
+                }
+                .accessibilityLabel("Dismiss message bubble")
+            }
+
+            HStack(spacing: 8) {
+                if let code = bubble.otpCode {
+                    Button {
+                        onCopyOtp(code)
+                        copied = true
+                    } label: {
+                        Label(copied ? "Copied \(code)" : "Copy \(code)", systemImage: copied ? "checkmark.circle.fill" : "doc.on.doc")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color(red: 0.08, green: 0.56, blue: 0.30))
+                            .cornerRadius(14)
+                    }
+                }
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        isReplying.toggle()
+                    }
+                    if isReplying { onExpandReply() }
+                } label: {
+                    Label("Reply", systemImage: "arrowshape.turn.up.left.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.16))
+                        .cornerRadius(14)
+                }
+
+                Button(action: onOpenThread) {
+                    Text("Open")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color(.secondarySystemBackground))
+                        .cornerRadius(14)
+                }
+                Spacer()
+            }
+
+            if isReplying {
+                HStack(spacing: 8) {
+                    TextField("Reply to \(bubble.senderDisplay)...", text: $draft)
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground))
+                        .cornerRadius(18)
+                    Button {
+                        let text = draft
+                        draft = ""
+                        onSendReply(text)
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundColor(Color(red: 0.16, green: 0.76, blue: 0.32))
+                    }
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(.systemBackground))
+        .cornerRadius(20)
+        .overlay(
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.32), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 14, x: 0, y: 6)
+        .gesture(
+            DragGesture(minimumDistance: 20)
+                .onEnded { value in
+                    if value.translation.height < -24 {
+                        onDismiss()
+                    }
+                }
+        )
     }
 }
 
@@ -1011,6 +1185,7 @@ struct IosMessagesView: View {
     @State private var showCompose = false
     @State private var composeTo = ""
     @State private var composeBody = ""
+    @State private var navPath: [String] = []
 
     private var allThreads: [SmsThread] {
         var latestByKey: [String: SmsMessageEntry] = [:]
@@ -1074,8 +1249,25 @@ struct IosMessagesView: View {
         }.prefix(25).map { $0 }
     }
 
+    private func applyPendingNavigation() {
+        if client.requestedOtpFilter {
+            showOtpOnly = true
+            client.requestedOtpFilter = false
+        }
+        if client.requestedCompose {
+            composeTo = client.requestedThreadAddress ?? ""
+            composeBody = ""
+            showCompose = true
+            client.requestedCompose = false
+            client.requestedThreadAddress = nil
+        } else if let target = client.requestedThreadAddress, !target.isEmpty {
+            client.requestedThreadAddress = nil
+            navPath = [target]
+        }
+    }
+
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             VStack(spacing: 0) {
                 if let otp = client.latestOtp {
                     HStack(spacing: 10) {
@@ -1130,9 +1322,7 @@ struct IosMessagesView: View {
                     } else {
                         ForEach(filteredThreads) { thread in
                             let hasLatestOtp = thread.latest.direction != "out" && OtpExtractor.extractCode(from: thread.latest.body, sender: thread.latest.address) != nil
-                            NavigationLink {
-                                IosSmsThreadView(client: client, address: thread.address)
-                            } label: {
+                            NavigationLink(value: thread.address) {
                                 HStack(alignment: .top, spacing: 10) {
                                     Circle()
                                         .fill(thread.hasFailed ? Color.red.opacity(0.16) : Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.18))
@@ -1199,9 +1389,28 @@ struct IosMessagesView: View {
                 .background(Color(.systemBackground))
             }
             .navigationTitle("Messages")
+            .navigationDestination(for: String.self) { address in
+                IosSmsThreadView(client: client, address: address)
+            }
             .onAppear {
                 client.markMessagesRead()
                 client.syncMessages()
+                applyPendingNavigation()
+            }
+            .onChange(of: client.requestedCompose) { next in
+                if next {
+                    applyPendingNavigation()
+                }
+            }
+            .onChange(of: client.requestedOtpFilter) { next in
+                if next {
+                    applyPendingNavigation()
+                }
+            }
+            .onChange(of: client.requestedThreadAddress) { next in
+                if next != nil {
+                    applyPendingNavigation()
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -1388,10 +1597,19 @@ struct IosSmsThreadView: View {
                     .padding(14)
                 }
                 .onAppear {
+                    let key = ActorClient.phoneMatchKey(address)
+                    client.activeThreadKey = key.isEmpty ? address : key
                     if let last = threadMessages.last {
                         DispatchQueue.main.async {
                             proxy.scrollTo(last.id, anchor: .bottom)
                         }
+                    }
+                }
+                .onDisappear {
+                    let key = ActorClient.phoneMatchKey(address)
+                    let resolved = key.isEmpty ? address : key
+                    if client.activeThreadKey == resolved {
+                        client.activeThreadKey = nil
                     }
                 }
                 .onChange(of: threadMessages.count) { _ in
@@ -1500,6 +1718,25 @@ struct IosSettingsView: View {
                     ))
                 }
 
+                Section(header: Text("Messages Icon, Widget & Counter"), footer: Text("To add the live Messages widget: touch and hold your Home Screen, tap + → Phone, and choose the Small or Medium widget (or Lock Screen counter). For a separate green Messages icon via Apple Shortcuts, copy the link below and use \"Open URL\" → \"Add to Home Screen\".")) {
+                    Picker("App Icon Badge", selection: Binding(
+                        get: { client.badgeMode },
+                        set: { client.setBadgeMode($0) }
+                    )) {
+                        ForEach(AppBadgeMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    Button("Copy Messages Shortcut Link") {
+                        UIPasteboard.general.string = "simplecallphone://messages"
+                        client.configStatusMessage = "Copied simplecallphone://messages"
+                    }
+                    Button("Copy New Message Shortcut Link") {
+                        UIPasteboard.general.string = "simplecallphone://compose"
+                        client.configStatusMessage = "Copied simplecallphone://compose"
+                    }
+                }
+
                 Section(header: Text("Remembered Device & Config"), footer: Text("Both phones automatically save every Wi-Fi and Hotspot address once connected for instant reconnection.")) {
                     LabeledContent("Paired Device", value: client.peerDeviceName)
                     if !client.knownHostAddresses.isEmpty {
@@ -1530,7 +1767,7 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.8.6")
+                    LabeledContent("Version", value: "1.8.7")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

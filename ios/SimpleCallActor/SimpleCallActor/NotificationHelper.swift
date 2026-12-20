@@ -18,17 +18,23 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
     static let actionCopyOtp = "TRRN_ACTION_COPY_OTP"
 
     private static let ringtoneFileName = "trrn_ring.wav"
+    private static let smsSoundFileName = "trrn_sms.wav"
+    private static let smsIconFileName = "trrn_sms_bubble.png"
+    private static let otpIconFileName = "trrn_otp_shield.png"
 
     var onAnswerFromNotification: (() -> Void)?
     var onDeclineFromNotification: (() -> Void)?
     var onReplySms: ((String, String, Int) -> Void)?
-    var onOpenMessages: (() -> Void)?
+    var onOpenMessages: ((String?) -> Void)?
     var onOpenRecents: (() -> Void)?
 
     private var ringPlayer: AVAudioPlayer?
     private var vibrateTimer: Timer?
     private var ringtoneWavData: Data?
     private var notificationRingtoneReady: Bool = false
+    private var smsSoundReady: Bool = false
+    private var smsIconMasterUrl: URL?
+    private var otpIconMasterUrl: URL?
 
     private override init() {
         super.init()
@@ -39,6 +45,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         center.delegate = self
 
         prepareRingtoneFileIfNeeded()
+        prepareSmsSoundAndIconsIfNeeded()
 
         // Incoming Call category with Accept & Decline buttons
         let answer = UNNotificationAction(
@@ -192,6 +199,153 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
     }
 
+    // MARK: - Distinct SMS Chime & Green Bubble Notification Icon
+
+    private func prepareSmsSoundAndIconsIfNeeded() {
+        let fm = FileManager.default
+        if let libraryDir = fm.urls(for: .libraryDirectory, in: .userDomainMask).first {
+            let soundsDir = libraryDir.appendingPathComponent("Sounds", isDirectory: true)
+            do {
+                try fm.createDirectory(at: soundsDir, withIntermediateDirectories: true)
+                let target = soundsDir.appendingPathComponent(Self.smsSoundFileName)
+                if !fm.fileExists(atPath: target.path) {
+                    let smsWav = Self.generateSmsChimeWav()
+                    try smsWav.write(to: target, options: .atomic)
+                }
+                smsSoundReady = true
+            } catch {
+                smsSoundReady = false
+            }
+        }
+
+        if let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let smsUrl = cacheDir.appendingPathComponent(Self.smsIconFileName)
+            let otpUrl = cacheDir.appendingPathComponent(Self.otpIconFileName)
+            if !fm.fileExists(atPath: smsUrl.path), let data = Self.renderBubbleThumbnailPng(isOtp: false) {
+                try? data.write(to: smsUrl, options: .atomic)
+            }
+            if !fm.fileExists(atPath: otpUrl.path), let data = Self.renderBubbleThumbnailPng(isOtp: true) {
+                try? data.write(to: otpUrl, options: .atomic)
+            }
+            smsIconMasterUrl = fm.fileExists(atPath: smsUrl.path) ? smsUrl : nil
+            otpIconMasterUrl = fm.fileExists(atPath: otpUrl.path) ? otpUrl : nil
+        }
+    }
+
+    /// Crisp two-note glass message chime (G5 -> C6) clearly distinct from the phone call ringtone.
+    private static func generateSmsChimeWav() -> Data {
+        let sampleRate = 16000
+        let durationSec = 0.52
+        let totalSamples = Int(Double(sampleRate) * durationSec)
+        var pcm = Data(capacity: totalSamples * 2)
+
+        for i in 0..<totalSamples {
+            let t = Double(i) / Double(sampleRate)
+            var sampleVal: Double = 0
+
+            // Note 1: soft bell G5 (784 Hz)
+            if t < 0.28 {
+                let env = min(1.0, t / 0.008) * exp(-t * 14.0)
+                let wave = 0.72 * sin(2.0 * .pi * 783.99 * t) + 0.22 * sin(2.0 * .pi * 1567.98 * t)
+                sampleVal += wave * env * 0.42
+            }
+            // Note 2: brighter glass C6 (1046.5 Hz) starting at 0.11s
+            if t >= 0.11 {
+                let nt = t - 0.11
+                let env = min(1.0, nt / 0.008) * exp(-nt * 10.5)
+                let wave = 0.70 * sin(2.0 * .pi * 1046.50 * nt) + 0.25 * sin(2.0 * .pi * 2093.0 * nt)
+                sampleVal += wave * env * 0.48
+            }
+
+            let clamped = max(-1.0, min(1.0, sampleVal))
+            var int16 = Int16(clamped * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+        }
+
+        var header = Data(capacity: 44)
+        let byteRate = UInt32(sampleRate * 2)
+        let dataSize = UInt32(pcm.count)
+        let chunkSize = UInt32(36) + dataSize
+        header.append(contentsOf: "RIFF".utf8)
+        appendLE(chunkSize, to: &header)
+        header.append(contentsOf: "WAVE".utf8)
+        header.append(contentsOf: "fmt ".utf8)
+        appendLE(UInt32(16), to: &header)
+        appendLE(UInt16(1), to: &header)
+        appendLE(UInt16(1), to: &header)
+        appendLE(UInt32(sampleRate), to: &header)
+        appendLE(byteRate, to: &header)
+        appendLE(UInt16(2), to: &header)
+        appendLE(UInt16(16), to: &header)
+        header.append(contentsOf: "data".utf8)
+        appendLE(dataSize, to: &header)
+
+        var wav = Data(capacity: header.count + pcm.count)
+        wav.append(header)
+        wav.append(pcm)
+        return wav
+    }
+
+    private static func renderBubbleThumbnailPng(isOtp: Bool) -> Data? {
+        let size = CGSize(width: 160, height: 160)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let image = renderer.image { ctx in
+            let rect = CGRect(origin: .zero, size: size)
+            let bgPath = UIBezierPath(roundedRect: rect, cornerRadius: 36)
+            bgPath.addClip()
+
+            let topColor = isOtp
+                ? UIColor(red: 0.05, green: 0.56, blue: 0.34, alpha: 1.0)
+                : UIColor(red: 0.30, green: 0.87, blue: 0.44, alpha: 1.0)
+            let bottomColor = isOtp
+                ? UIColor(red: 0.02, green: 0.38, blue: 0.24, alpha: 1.0)
+                : UIColor(red: 0.12, green: 0.72, blue: 0.30, alpha: 1.0)
+
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            if let gradient = CGGradient(
+                colorsSpace: colorSpace,
+                colors: [topColor.cgColor, bottomColor.cgColor] as CFArray,
+                locations: [0.0, 1.0]
+            ) {
+                ctx.cgContext.drawLinearGradient(
+                    gradient,
+                    start: CGPoint(x: 80, y: 0),
+                    end: CGPoint(x: 80, y: 160),
+                    options: []
+                )
+            } else {
+                bottomColor.setFill()
+                bgPath.fill()
+            }
+
+            let symbolName = isOtp ? "lock.shield.fill" : "message.fill"
+            let cfg = UIImage.SymbolConfiguration(pointSize: 78, weight: .bold)
+            if let symbol = UIImage(systemName: symbolName, withConfiguration: cfg)?.withTintColor(.white, renderingMode: .alwaysOriginal) {
+                let sSize = symbol.size
+                let origin = CGPoint(x: (size.width - sSize.width) / 2.0, y: (size.height - sSize.height) / 2.0)
+                symbol.draw(in: CGRect(origin: origin, size: sSize))
+            }
+        }
+        return image.pngData()
+    }
+
+    private func makeSmsAttachment(isOtp: Bool) -> UNNotificationAttachment? {
+        guard let master = isOtp ? otpIconMasterUrl : smsIconMasterUrl else { return nil }
+        let tempUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trrn-att-\(UUID().uuidString).png")
+        do {
+            try FileManager.default.copyItem(at: master, to: tempUrl)
+            return try UNNotificationAttachment(
+                identifier: isOtp ? "otp-icon" : "sms-icon",
+                url: tempUrl,
+                options: [UNNotificationAttachmentOptionsThumbnailHiddenKey: false]
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: tempUrl)
+            return nil
+        }
+    }
+
     func startRingtone() {
         stopRingtone()
         let session = AVAudioSession.sharedInstance()
@@ -275,7 +429,14 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
             content.categoryIdentifier = Self.smsMessageCategory
         }
         content.body = body
-        content.sound = .default
+        if smsSoundReady {
+            content.sound = UNNotificationSound(named: UNNotificationSoundName(Self.smsSoundFileName))
+        } else {
+            content.sound = .default
+        }
+        if let attachment = makeSmsAttachment(isOtp: otp != nil) {
+            content.attachments = [attachment]
+        }
         content.threadIdentifier = "sms-\(senderAddress)"
         content.interruptionLevel = .timeSensitive
         var info: [String: Any] = [
@@ -368,7 +529,8 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         default:
             if let route = info["route"] as? String {
                 if route == "messages" {
-                    onOpenMessages?()
+                    let addr = info["address"] as? String
+                    onOpenMessages?(addr)
                 } else if route == "recents" {
                     onOpenRecents?()
                 }

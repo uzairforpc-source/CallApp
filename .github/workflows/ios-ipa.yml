@@ -56,6 +56,8 @@ jobs:
           test -f "Payload/$BUNDLE_NAME/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "Payload/$BUNDLE_NAME/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :UILaunchStoryboardName" "Payload/$BUNDLE_NAME/Info.plist"
+          test -f "Payload/$BUNDLE_NAME/PlugIns/MessagesWidget.appex/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "Payload/$BUNDLE_NAME/PlugIns/MessagesWidget.appex/Info.plist"
           zip -r SimpleCallActor-SideStore.ipa Payload
 
       - name: Upload SideStore IPA artifact

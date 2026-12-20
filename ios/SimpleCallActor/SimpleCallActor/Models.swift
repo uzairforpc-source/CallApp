@@ -105,6 +105,33 @@ struct DetectedOtp: Identifiable, Equatable {
     let copiedAutomatically: Bool
 }
 
+enum AppBadgeMode: String, CaseIterable, Identifiable {
+    case combined = "combined"
+    case messagesOnly = "messages_only"
+    case off = "off"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .combined: return "Messages + Missed Calls"
+        case .messagesOnly: return "Messages Only"
+        case .off: return "Off"
+        }
+    }
+}
+
+struct IncomingReplyBubble: Identifiable, Equatable {
+    let id: String
+    let senderDisplay: String
+    let address: String
+    let body: String
+    let simSlot: Int
+    let timestamp: Int64
+    let otpCode: String?
+    let otpBrand: String?
+}
+
 struct SignalingEnvelope: Codable {
     var type: String
     var protocolVersion: Int? = ActorConstants.protocolVersion

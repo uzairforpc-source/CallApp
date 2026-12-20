@@ -34,13 +34,19 @@ final class ActorClient: ObservableObject {
     @Published var unreadMessagesCount: Int = 0
     @Published var missedCallsCount: Int = 0
     @Published var requestedTab: Int? = nil
+    @Published var requestedCompose: Bool = false
+    @Published var requestedOtpFilter: Bool = false
+    @Published var requestedThreadAddress: String? = nil
     @Published var latestOtp: DetectedOtp? = nil
+    @Published var activeReplyBubble: IncomingReplyBubble? = nil
+    var activeThreadKey: String? = nil
 
     @Published var bluetoothWakeEnabled: Bool = true
     @Published var bluetoothStatusText: String = "Bluetooth Auto-Wake ready."
     @Published var callKitEnabled: Bool = true
     @Published var keepAliveWhileLocked: Bool = true
     @Published var autoCopyOtp: Bool = true
+    @Published var badgeMode: AppBadgeMode = .combined
     @Published var isDialCooldown: Bool = false
 
     @Published var discoveredHostIp: String? = nil
@@ -117,6 +123,9 @@ final class ActorClient: ObservableObject {
     private var consecutiveHeartbeatFailures: Int = 0
     private var activeAudioBridgePort: UInt16? = nil
 
+    private var replyBubbleDismissTask: Task<Void, Never>?
+    private var lastWidgetSnapshot: WidgetMessagesSnapshot? = nil
+
     private let defaults = UserDefaults.standard
     private enum Keys {
         static let deviceId = "actor_device_id"
@@ -132,6 +141,8 @@ final class ActorClient: ObservableObject {
         static let callKitEnabled = "actor_callkit_enabled"
         static let keepAliveWhileLocked = "actor_keep_alive_locked"
         static let autoCopyOtp = "actor_auto_copy_otp"
+        static let badgeMode = "actor_badge_mode"
+        static let unreadSmsCount = "actor_unread_sms_count"
         static let knownAddresses = "actor_known_addresses"
         static let peerDeviceId = "actor_peer_device_id"
         static let peerDeviceName = "actor_peer_device_name"
@@ -168,6 +179,11 @@ final class ActorClient: ObservableObject {
         if defaults.object(forKey: Keys.autoCopyOtp) != nil {
             self.autoCopyOtp = defaults.bool(forKey: Keys.autoCopyOtp)
         }
+        if let rawMode = defaults.string(forKey: Keys.badgeMode),
+           let mode = AppBadgeMode(rawValue: rawMode) {
+            self.badgeMode = mode
+        }
+        self.unreadMessagesCount = defaults.integer(forKey: Keys.unreadSmsCount)
         if let raw = defaults.data(forKey: Keys.recents),
            let decoded = try? JSONDecoder().decode([RecentCallEntry].self, from: raw) {
             self.recents = decoded
@@ -216,8 +232,14 @@ final class ActorClient: ObservableObject {
         helper.onReplySms = { [weak self] address, body, slot in
             Task { @MainActor in self?.sendSms(to: address, body: body, simSlot: slot) }
         }
-        helper.onOpenMessages = { [weak self] in
-            Task { @MainActor in self?.requestedTab = 3 }
+        helper.onOpenMessages = { [weak self] address in
+            Task { @MainActor in
+                guard let self else { return }
+                self.requestedTab = 3
+                if let address, !address.isEmpty {
+                    self.requestedThreadAddress = address
+                }
+            }
         }
         helper.onOpenRecents = { [weak self] in
             Task { @MainActor in self?.requestedTab = 0 }
@@ -288,8 +310,144 @@ final class ActorClient: ObservableObject {
         }
     }
 
+    var currentBadgeCount: Int {
+        switch badgeMode {
+        case .combined: return unreadMessagesCount + missedCallsCount
+        case .messagesOnly: return unreadMessagesCount
+        case .off: return 0
+        }
+    }
+
     func syncAppBadge() {
-        NotificationHelper.shared.updateBadge(count: unreadMessagesCount + missedCallsCount)
+        defaults.set(unreadMessagesCount, forKey: Keys.unreadSmsCount)
+        NotificationHelper.shared.updateBadge(count: currentBadgeCount)
+        syncWidgetSnapshot()
+    }
+
+    func setBadgeMode(_ mode: AppBadgeMode) {
+        badgeMode = mode
+        defaults.set(mode.rawValue, forKey: Keys.badgeMode)
+        syncAppBadge()
+    }
+
+    func syncWidgetSnapshot() {
+        var latestByKey: [String: SmsMessageEntry] = [:]
+        for msg in smsMessages {
+            let match = Self.phoneMatchKey(msg.address)
+            let key = match.isEmpty ? msg.address : match
+            if let existing = latestByKey[key] {
+                if msg.timestamp >= existing.timestamp {
+                    latestByKey[key] = msg
+                }
+            } else {
+                latestByKey[key] = msg
+            }
+        }
+        let topThreads = latestByKey.values
+            .sorted { $0.timestamp > $1.timestamp }
+            .prefix(3)
+            .map { msg -> WidgetSmsPreview in
+                let code = msg.direction != "out" ? OtpExtractor.extractCode(from: msg.body, sender: msg.address) : nil
+                return WidgetSmsPreview(
+                    id: msg.id,
+                    sender: contactName(for: msg.address) ?? msg.address,
+                    address: msg.address,
+                    body: msg.body,
+                    simSlot: msg.simSlot,
+                    timestampMs: msg.timestamp,
+                    isOutgoing: msg.direction == "out",
+                    otpCode: code
+                )
+            }
+
+        let snapshot = WidgetMessagesSnapshot(
+            unreadSmsCount: unreadMessagesCount,
+            missedCallsCount: missedCallsCount,
+            isConnected: connectionState == .connected,
+            latestOtpCode: latestOtp?.code,
+            latestOtpBrand: latestOtp?.brand,
+            recentPreviews: Array(topThreads),
+            updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+
+        if let prev = lastWidgetSnapshot {
+            let same = prev.unreadSmsCount == snapshot.unreadSmsCount &&
+                prev.missedCallsCount == snapshot.missedCallsCount &&
+                prev.isConnected == snapshot.isConnected &&
+                prev.latestOtpCode == snapshot.latestOtpCode &&
+                prev.latestOtpBrand == snapshot.latestOtpBrand &&
+                prev.recentPreviews == snapshot.recentPreviews
+            if same { return }
+        }
+        lastWidgetSnapshot = snapshot
+        SharedWidgetStore.save(snapshot)
+    }
+
+    func handleIncomingUrl(_ url: URL) {
+        guard url.scheme?.lowercased() == "simplecallphone" else { return }
+        let host = (url.host ?? "").lowercased()
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let toParam = components?.queryItems?.first(where: { $0.name == "to" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch host {
+        case "messages", "sms":
+            requestedOtpFilter = false
+            requestedTab = 3
+            if let toParam, !toParam.isEmpty {
+                requestedThreadAddress = toParam
+            }
+        case "compose", "newmessage":
+            requestedOtpFilter = false
+            requestedTab = 3
+            requestedCompose = true
+            if let toParam, !toParam.isEmpty {
+                requestedThreadAddress = toParam
+            }
+        case "otp":
+            requestedOtpFilter = true
+            requestedTab = 3
+        case "keypad", "dial":
+            requestedTab = 2
+        case "recents", "calls":
+            requestedTab = 0
+        default:
+            requestedTab = 3
+        }
+    }
+
+    func handleQuickAction(_ actionType: String) {
+        switch actionType {
+        case "com.trrn.relay.actor.messages":
+            requestedOtpFilter = false
+            requestedTab = 3
+        case "com.trrn.relay.actor.compose":
+            requestedOtpFilter = false
+            requestedTab = 3
+            requestedCompose = true
+        case "com.trrn.relay.actor.keypad":
+            requestedTab = 2
+        default:
+            break
+        }
+    }
+
+    func pauseReplyBubbleAutoDismiss() {
+        replyBubbleDismissTask?.cancel()
+        replyBubbleDismissTask = nil
+    }
+
+    func dismissReplyBubble() {
+        replyBubbleDismissTask?.cancel()
+        replyBubbleDismissTask = nil
+        activeReplyBubble = nil
+    }
+
+    func sendQuickReply(bubble: IncomingReplyBubble, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sendSms(to: bubble.address, body: trimmed, simSlot: bubble.simSlot)
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.success)
+        dismissReplyBubble()
     }
 
     func requestNotificationPermission() {
@@ -693,6 +851,7 @@ final class ActorClient: ObservableObject {
         if let encoded = try? JSONEncoder().encode(trimmed) {
             defaults.set(encoded, forKey: Keys.sms)
         }
+        syncWidgetSnapshot()
     }
 
     // MARK: - Network Change Auto-Reconnect & Discovery
@@ -1241,7 +1400,7 @@ final class ActorClient: ObservableObject {
                     NotificationHelper.shared.notifyMissedCall(
                         caller: contactName(for: activeNumber) ?? activeNumber,
                         simLabel: "SIM \(selectedSimSlot + 1)",
-                        badgeCount: unreadMessagesCount + missedCallsCount
+                        badgeCount: currentBadgeCount
                     )
                 }
                 if !activeNumber.isEmpty && (prevState == .active || prevState == .dialing || prevState == .ringing) {
@@ -1405,16 +1564,43 @@ final class ActorClient: ObservableObject {
                     latestOtp = otp
                     detectedOtp = otp
                 }
+                let senderDisplay = contactName(for: from) ?? from
                 unreadMessagesCount += 1
                 syncAppBadge()
                 NotificationHelper.shared.notifySms(
-                    senderDisplay: contactName(for: from) ?? from,
+                    senderDisplay: senderDisplay,
                     senderAddress: from,
                     body: body,
                     simSlot: slot,
-                    badgeCount: unreadMessagesCount + missedCallsCount,
+                    badgeCount: currentBadgeCount,
                     otp: detectedOtp
                 )
+                let incomingKey = Self.phoneMatchKey(from)
+                let sameThreadOpen = !incomingKey.isEmpty && activeThreadKey == incomingKey
+                if callState == .idle && !sameThreadOpen {
+                    let bubble = IncomingReplyBubble(
+                        id: "bub-\(ts)-\(UUID().uuidString.prefix(4))",
+                        senderDisplay: senderDisplay,
+                        address: from,
+                        body: body,
+                        simSlot: slot,
+                        timestamp: ts,
+                        otpCode: detectedOtp?.code,
+                        otpBrand: detectedOtp?.brand
+                    )
+                    activeReplyBubble = bubble
+                    replyBubbleDismissTask?.cancel()
+                    let bubbleId = bubble.id
+                    replyBubbleDismissTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 12_000_000_000)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            if self?.activeReplyBubble?.id == bubbleId {
+                                self?.activeReplyBubble = nil
+                            }
+                        }
+                    }
+                }
             }
 
         case "ERROR":
