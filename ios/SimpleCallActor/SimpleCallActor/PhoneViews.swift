@@ -37,8 +37,12 @@ struct ActorRootView: View {
                                 client.placeCall(number)
                             },
                             onMessage: { number in
-                                pendingSmsAddress = number
-                                selectedTab = 3
+                                if client.isMessagesAppInstalled {
+                                    client.openMessagesApp(address: number)
+                                } else {
+                                    pendingSmsAddress = number
+                                    selectedTab = 3
+                                }
                             }
                         )
                         .tabItem {
@@ -83,6 +87,16 @@ struct ActorRootView: View {
                         if let next {
                             selectedTab = next
                             client.requestedTab = nil
+                        }
+                    }
+                    .onChange(of: client.requestedDialNumber) { next in
+                        if let next, !next.isEmpty {
+                            dialNumber = next
+                            selectedTab = 2
+                            client.requestedDialNumber = nil
+                            if client.canPlaceCalls {
+                                client.placeCall(next)
+                            }
                         }
                     }
                 }
@@ -568,7 +582,7 @@ struct IosKeypadView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(!client.canPlaceCalls)
+                .disabled(client.connectionState != .connected || !client.isSocketAlive || client.callState != .idle)
 
                 Button {
                     if !dialNumber.isEmpty {
@@ -1064,6 +1078,25 @@ struct IosMessagesView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if client.isMessagesAppInstalled {
+                    HStack(spacing: 10) {
+                        Image(systemName: "message.fill")
+                            .foregroundColor(Color(red: 0.12, green: 0.75, blue: 0.30))
+                        Text("Standalone Messages app is installed")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Button("Open") {
+                            client.openMessagesApp()
+                        }
+                        .font(.caption.bold())
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 0.12, green: 0.75, blue: 0.30))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color(red: 0.92, green: 0.99, blue: 0.94))
+                }
                 List {
                     if filteredThreads.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
@@ -1369,6 +1402,25 @@ struct IosSettingsView: View {
                     ))
                 }
 
+                Section(header: Text("Messages App & OTP"), footer: Text("iOS restricts the native \"From Messages\" keyboard bar to Apple's system SMS app. Auto-Copy puts incoming JazzCash, Easypaisa, and bank OTPs on your clipboard immediately for one-tap Paste.")) {
+                    Toggle("Auto-Copy Banking OTPs", isOn: Binding(
+                        get: { client.autoCopyOtp },
+                        set: { client.toggleAutoCopyOtp($0) }
+                    ))
+                    if client.isMessagesAppInstalled {
+                        Button("Open Messages App") {
+                            client.openMessagesApp()
+                        }
+                        Button("Sync Pairing to Messages App") {
+                            client.sharePairingWithMessagesApp()
+                        }
+                    } else {
+                        Text("Install the standalone Messages IPA for the dedicated iPhone Messages experience.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
                 Section(header: Text("Remembered Device & Config"), footer: Text("Both phones automatically save every Wi-Fi and Hotspot address once connected for instant reconnection.")) {
                     LabeledContent("Paired Device", value: client.peerDeviceName)
                     if !client.knownHostAddresses.isEmpty {
@@ -1399,7 +1451,7 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.8.3")
+                    LabeledContent("Version", value: "1.8.5")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

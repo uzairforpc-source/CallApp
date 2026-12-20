@@ -6,6 +6,7 @@ import AVFoundation
 import AudioToolbox
 import UIKit
 import Contacts
+import os
 
 @MainActor
 final class ActorClient: ObservableObject {
@@ -33,11 +34,13 @@ final class ActorClient: ObservableObject {
     @Published var unreadMessagesCount: Int = 0
     @Published var missedCallsCount: Int = 0
     @Published var requestedTab: Int? = nil
+    @Published var requestedDialNumber: String? = nil
 
     @Published var bluetoothWakeEnabled: Bool = true
     @Published var bluetoothStatusText: String = "Bluetooth Auto-Wake ready."
     @Published var callKitEnabled: Bool = true
     @Published var keepAliveWhileLocked: Bool = true
+    @Published var autoCopyOtp: Bool = true
     @Published var isDialCooldown: Bool = false
 
     @Published var discoveredHostIp: String? = nil
@@ -61,7 +64,6 @@ final class ActorClient: ObservableObject {
         isBound &&
         connectionState == .connected &&
         isSocketAlive &&
-        webSocketTask?.state == .running &&
         callState == .idle &&
         !isDialCooldown &&
         !pendingHangupOnReconnect
@@ -99,7 +101,8 @@ final class ActorClient: ObservableObject {
     private var ussdTimeoutTask: Task<Void, Never>?
     private var dialCooldownTask: Task<Void, Never>?
     private var hangupRetryTask: Task<Void, Never>?
-    private var pendingHangupOnReconnect: Bool = false
+    private var hangupClearTask: Task<Void, Never>?
+    @Published var pendingHangupOnReconnect: Bool = false
     private var pendingHangupRequestId: String?
     private var callStartedAt: Date = Date.distantPast
     private var lastHangupAt: Date = Date.distantPast
@@ -128,6 +131,7 @@ final class ActorClient: ObservableObject {
         static let btWakeEnabled = "actor_bt_wake_enabled"
         static let callKitEnabled = "actor_callkit_enabled"
         static let keepAliveWhileLocked = "actor_keep_alive_locked"
+        static let autoCopyOtp = "actor_auto_copy_otp"
         static let knownAddresses = "actor_known_addresses"
         static let peerDeviceId = "actor_peer_device_id"
         static let peerDeviceName = "actor_peer_device_name"
@@ -161,6 +165,9 @@ final class ActorClient: ObservableObject {
         if defaults.object(forKey: Keys.keepAliveWhileLocked) != nil {
             self.keepAliveWhileLocked = defaults.bool(forKey: Keys.keepAliveWhileLocked)
         }
+        if defaults.object(forKey: Keys.autoCopyOtp) != nil {
+            self.autoCopyOtp = defaults.bool(forKey: Keys.autoCopyOtp)
+        }
         if let raw = defaults.data(forKey: Keys.recents),
            let decoded = try? JSONDecoder().decode([RecentCallEntry].self, from: raw) {
             self.recents = decoded
@@ -177,6 +184,24 @@ final class ActorClient: ObservableObject {
         configureNotificationsAndBluetooth()
         startNetworkPathMonitor()
         startDiscovery()
+    }
+
+    func ensureMicrophonePermission(completion: ((Bool) -> Void)? = nil) {
+        let session = AVAudioSession.sharedInstance()
+        switch session.recordPermission {
+        case .granted:
+            completion?(true)
+        case .denied:
+            completion?(false)
+        case .undetermined:
+            session.requestRecordPermission { granted in
+                DispatchQueue.main.async {
+                    completion?(granted)
+                }
+            }
+        @unknown default:
+            completion?(false)
+        }
     }
 
     private func configureNotificationsAndBluetooth() {
@@ -290,6 +315,107 @@ final class ActorClient: ObservableObject {
         keepAliveWhileLocked = enabled
         defaults.set(enabled, forKey: Keys.keepAliveWhileLocked)
         BackgroundKeepAlive.shared.setEnabled(isBound && enabled)
+    }
+
+    func toggleAutoCopyOtp(_ enabled: Bool) {
+        autoCopyOtp = enabled
+        defaults.set(enabled, forKey: Keys.autoCopyOtp)
+    }
+
+    // MARK: - Standalone Messages App Linking (One-Time Pairing & Quick Jump)
+
+    var isMessagesAppInstalled: Bool {
+        guard let url = URL(string: "simplecallmsg://") else { return false }
+        return UIApplication.shared.canOpenURL(url)
+    }
+
+    func openMessagesApp(address: String? = nil) {
+        var comps = URLComponents()
+        comps.scheme = "simplecallmsg"
+        if let raw = address?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            comps.host = "thread"
+            comps.queryItems = [URLQueryItem(name: "address", value: raw)]
+        } else {
+            comps.host = "open"
+        }
+        if let url = comps.url, UIApplication.shared.canOpenURL(url) {
+            UIApplication.shared.open(url)
+        }
+    }
+
+    func sharePairingWithMessagesApp() {
+        let token = defaults.string(forKey: Keys.boundToken) ?? ""
+        guard isBound, !token.isEmpty else {
+            configStatusMessage = "Pair Phone with your Actual Android phone first."
+            return
+        }
+        var comps = URLComponents()
+        comps.scheme = "simplecallmsg"
+        comps.host = "pair"
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "token", value: token),
+            URLQueryItem(name: "id", value: peerDeviceId),
+            URLQueryItem(name: "name", value: peerDeviceName)
+        ]
+        if let ip = discoveredHostIp ?? defaults.string(forKey: Keys.boundHostIp), !ip.isEmpty {
+            items.append(URLQueryItem(name: "ip", value: ip))
+        }
+        if !knownHostAddresses.isEmpty {
+            items.append(URLQueryItem(name: "addrs", value: knownHostAddresses.joined(separator: ",")))
+        }
+        comps.queryItems = items
+        if let url = comps.url, UIApplication.shared.canOpenURL(url) {
+            UIApplication.shared.open(url)
+        } else {
+            configStatusMessage = "Install the Messages app first, or copy the saved peer config."
+        }
+    }
+
+    func handleIncomingUrl(_ url: URL) {
+        guard url.scheme == "simplecallphone" else { return }
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let queryMap: [String: String] = Dictionary(
+            uniqueKeysWithValues: (comps?.queryItems ?? []).compactMap { item in
+                guard let v = item.value else { return nil }
+                return (item.name, v)
+            }
+        )
+
+        switch url.host {
+        case "share-config":
+            let token = defaults.string(forKey: Keys.boundToken) ?? ""
+            guard isBound, !token.isEmpty else {
+                errorBanner = "Pair this Phone app first before syncing Messages."
+                return
+            }
+            let returnBase = queryMap["return"] ?? "simplecallmsg://pair"
+            guard var replyComps = URLComponents(string: returnBase) else { return }
+            var items: [URLQueryItem] = [
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "id", value: peerDeviceId),
+                URLQueryItem(name: "name", value: peerDeviceName)
+            ]
+            if let ip = discoveredHostIp ?? defaults.string(forKey: Keys.boundHostIp), !ip.isEmpty {
+                items.append(URLQueryItem(name: "ip", value: ip))
+            }
+            if !knownHostAddresses.isEmpty {
+                items.append(URLQueryItem(name: "addrs", value: knownHostAddresses.joined(separator: ",")))
+            }
+            replyComps.queryItems = items
+            if let replyUrl = replyComps.url {
+                UIApplication.shared.open(replyUrl)
+            }
+        case "dial":
+            if let raw = queryMap["number"] {
+                let cleaned = EmergencyGuard.sanitize(raw)
+                if !cleaned.isEmpty {
+                    requestedTab = 2
+                    requestedDialNumber = cleaned
+                }
+            }
+        default:
+            break
+        }
     }
 
     func shutdown() {
@@ -1073,6 +1199,7 @@ final class ActorClient: ObservableObject {
             startHeartbeat()
             startAutoSyncLoop()
             NotificationHelper.shared.requestAuthorization()
+            ensureMicrophonePermission()
             if bluetoothWakeEnabled {
                 bluetoothWake.start()
             }
@@ -1080,8 +1207,7 @@ final class ActorClient: ObservableObject {
             if pendingHangupOnReconnect {
                 let reqId = pendingHangupRequestId
                 sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: deviceId, requestId: reqId, reason: "delayed_hangup"))
-                pendingHangupOnReconnect = false
-                pendingHangupRequestId = nil
+                clearPendingHangup()
             }
             // Automatically sync all contacts, SMS history, and call log on connect
             syncAllDataSilently()
@@ -1190,10 +1316,7 @@ final class ActorClient: ObservableObject {
                 }
                 startCallTimer()
             } else if nextState == .idle || nextState == .ended || nextState == .failed {
-                hangupRetryTask?.cancel()
-                hangupRetryTask = nil
-                pendingHangupOnReconnect = false
-                pendingHangupRequestId = nil
+                clearPendingHangup()
                 NotificationHelper.shared.stopRingtone()
                 NotificationHelper.shared.clearIncomingCallNotification()
                 callKit.reportCallEnded(reason: nextState == .failed ? .failed : .remoteEnded)
@@ -1349,6 +1472,9 @@ final class ActorClient: ObservableObject {
                 )
             )
             if isNew {
+                if autoCopyOtp, let code = OtpExtractor.extractCode(from: body, sender: from) {
+                    UIPasteboard.general.string = code
+                }
                 unreadMessagesCount += 1
                 syncAppBadge()
                 NotificationHelper.shared.notifySms(
@@ -1480,8 +1606,12 @@ final class ActorClient: ObservableObject {
             }
             return
         }
-        guard callState == .idle, !pendingHangupOnReconnect else {
+        guard callState == .idle else {
             return
+        }
+        if pendingHangupOnReconnect {
+            // Do not permanently lock dialing if a previous hangup ack was missed while already connected
+            clearPendingHangup()
         }
         let now = Date()
         // Block accidental re-dial right after hanging up or duplicate double-taps
@@ -1560,14 +1690,25 @@ final class ActorClient: ObservableObject {
                 Task { @MainActor in
                     if self?.callState == .dialing {
                         self?.audioStatusNote = "Live ringback / carrier audio"
-                    } else {
+                    } else if self?.audioStatusNote == "Live ringback / carrier audio" || self?.audioStatusNote == "Connecting voice audio..." {
                         self?.audioStatusNote = nil
                     }
+                }
+            },
+            onAudioWarning: { [weak self] warning in
+                Task { @MainActor in
+                    self?.audioStatusNote = warning
                 }
             }
         )
         self.audioBridge = bridge
-        bridge.start()
+        ensureMicrophonePermission { [weak self, weak bridge] granted in
+            guard let self, let bridge, self.audioBridge === bridge else { return }
+            if !granted {
+                self.audioStatusNote = "Allow Microphone in iPhone Settings to send voice."
+            }
+            bridge.start()
+        }
     }
 
     func runUssdCode(_ rawCode: String) {
@@ -1718,6 +1859,15 @@ final class ActorClient: ObservableObject {
         }
     }
 
+    private func clearPendingHangup() {
+        hangupRetryTask?.cancel()
+        hangupRetryTask = nil
+        hangupClearTask?.cancel()
+        hangupClearTask = nil
+        pendingHangupOnReconnect = false
+        pendingHangupRequestId = nil
+    }
+
     private func sendReliableEndEnvelope(type: String, requestId: String?, reason: String) {
         let env = SignalingEnvelope(type: type, deviceId: deviceId, requestId: requestId, reason: reason)
         if connectionState != .connected || webSocketTask == nil {
@@ -1747,6 +1897,16 @@ final class ActorClient: ObservableObject {
                 if self.connectionState == .connected {
                     self.sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: self.deviceId, requestId: requestId, reason: "hangup_retry"))
                 }
+            }
+        }
+        // Safety auto-clear so a dropped CALL_STATE: ENDED echo never permanently locks the Keypad
+        hangupClearTask?.cancel()
+        hangupClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.pendingHangupOnReconnect, self.connectionState == .connected, self.isSocketAlive else { return }
+                self.clearPendingHangup()
             }
         }
     }
@@ -2098,6 +2258,295 @@ final class UdpBeaconListener {
     }
 }
 
+/// Minimal os_unfair_lock wrapper allocated on the heap so Swift exclusivity (SE-0176) is always satisfied.
+final class UnfairLock: @unchecked Sendable {
+    private let raw: os_unfair_lock_t
+
+    init() {
+        raw = os_unfair_lock_t.allocate(capacity: 1)
+        raw.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        raw.deinitialize(count: 1)
+        raw.deallocate()
+    }
+
+    func lock() {
+        os_unfair_lock_lock(raw)
+    }
+
+    func unlock() {
+        os_unfair_lock_unlock(raw)
+    }
+}
+
+/// Real-time safe circular jitter buffer for 16 kHz mono Int16 PCM downlink audio.
+/// Eliminates Wi-Fi packet jitter ("trrr" stutter) via an 80ms pre-buffer, sequence dedup,
+/// and smooth exponential decay on rare underruns instead of hard silence clicks.
+final class PcmJitterRingBuffer: @unchecked Sendable {
+    private let lock = UnfairLock()
+    private let capacity: Int
+    private let targetPrebuffer: Int
+    private let maxBuffered: Int
+    private var samples: [Int16]
+    private var readIndex: Int = 0
+    private var writeIndex: Int = 0
+    private var count: Int = 0
+    private var primed: Bool = false
+    private var lastSample: Float = 0.0
+    private var underrunSamples: Int = 0
+    private var hasSeq: Bool = false
+    private var lastSeq: UInt32 = 0
+
+    init(
+        capacity: Int = ActorConstants.samplesPerFrame * 24,      // 480ms ring
+        targetPrebuffer: Int = ActorConstants.samplesPerFrame * 4, // 80ms smooth cushion
+        maxBuffered: Int = ActorConstants.samplesPerFrame * 14     // 280ms latency cap
+    ) {
+        self.capacity = capacity
+        self.targetPrebuffer = targetPrebuffer
+        self.maxBuffered = maxBuffered
+        self.samples = [Int16](repeating: 0, count: capacity)
+    }
+
+    func reset() {
+        lock.lock()
+        readIndex = 0
+        writeIndex = 0
+        count = 0
+        primed = false
+        lastSample = 0.0
+        underrunSamples = 0
+        hasSeq = false
+        lastSeq = 0
+        lock.unlock()
+    }
+
+    func push(seq: UInt32, pcm: Data) {
+        let sampleCount = pcm.count / 2
+        guard sampleCount > 0 else { return }
+
+        lock.lock()
+        if hasSeq {
+            let delta = Int32(bitPattern: seq &- lastSeq)
+            if delta == 0 {
+                // Duplicate packet
+                lock.unlock()
+                return
+            } else if delta < 0 && delta > -40 {
+                // Late / already-played packet — drop to avoid backward buzz
+                lock.unlock()
+                return
+            } else if delta <= -40 {
+                // Remote audio stream restarted (sequence jumped back)
+                readIndex = 0
+                writeIndex = 0
+                count = 0
+                primed = false
+            } else if delta > 1 && delta <= 3 {
+                // Small packet loss (1–2 missing 20ms frames): fill one soft decay concealment frame
+                let concealCount = min(ActorConstants.samplesPerFrame, sampleCount)
+                var decay = samples[count > 0 ? (writeIndex - 1 + capacity) % capacity : 0]
+                for _ in 0..<concealCount {
+                    decay = Int16(Float(decay) * 0.88)
+                    if count == capacity {
+                        readIndex = (readIndex + 1) % capacity
+                        count -= 1
+                    }
+                    samples[writeIndex] = decay
+                    writeIndex = (writeIndex + 1) % capacity
+                    count += 1
+                }
+            }
+        }
+        hasSeq = true
+        lastSeq = seq
+
+        pcm.withUnsafeBytes { rawPtr in
+            let byteCount = sampleCount * 2
+            guard rawPtr.count >= byteCount else { return }
+            for i in 0..<sampleCount {
+                let lo = UInt16(rawPtr[i * 2])
+                let hi = UInt16(rawPtr[i * 2 + 1]) << 8
+                let sample = Int16(bitPattern: lo | hi)
+                if count == capacity {
+                    readIndex = (readIndex + 1) % capacity
+                    count -= 1
+                }
+                samples[writeIndex] = sample
+                writeIndex = (writeIndex + 1) % capacity
+                count += 1
+            }
+        }
+
+        // Trim oldest samples smoothly if Wi-Fi burst pushed latency above cap
+        if count > maxBuffered {
+            let drop = count - targetPrebuffer
+            readIndex = (readIndex + drop) % capacity
+            count -= drop
+        }
+
+        if !primed && count >= targetPrebuffer {
+            primed = true
+            underrunSamples = 0
+        }
+        lock.unlock()
+    }
+
+    func render(into dst: UnsafeMutablePointer<Float>, frameCount: Int) {
+        lock.lock()
+        if !primed {
+            if count >= targetPrebuffer {
+                primed = true
+                underrunSamples = 0
+            } else {
+                lock.unlock()
+                for i in 0..<frameCount {
+                    dst[i] = 0.0
+                }
+                return
+            }
+        }
+
+        var localCount = count
+        var localRead = readIndex
+        var localLast = lastSample
+        var localUnderrun = underrunSamples
+        let cap = capacity
+
+        for i in 0..<frameCount {
+            if localCount > 0 {
+                let s = Float(samples[localRead]) / 32768.0
+                localRead += 1
+                if localRead == cap { localRead = 0 }
+                localCount -= 1
+                localLast = s
+                localUnderrun = 0
+                dst[i] = s
+            } else {
+                // Soft exponential decay prevents sharp click/buzz on transient Wi-Fi jitter
+                localLast *= 0.85
+                dst[i] = localLast
+                localUnderrun += 1
+            }
+        }
+
+        readIndex = localRead
+        count = localCount
+        lastSample = localLast
+        underrunSamples = localUnderrun
+        // Only re-prime if genuinely dry for > 100ms so single dropped packets never stutter
+        if localUnderrun > ActorConstants.samplesPerFrame * 5 {
+            primed = false
+            underrunSamples = 0
+        }
+        lock.unlock()
+    }
+}
+
+/// Allocation-free phase-accumulating resampler converting any AVAudioPCMBuffer (Float32 or Int16,
+/// mono or multi-channel, any sample rate) into 16 kHz mono little-endian Int16 PCM bytes.
+final class PcmMicResampler {
+    private var phase: Double = 0.0
+    private var prevSample: Float = 0.0
+    private var initialized: Bool = false
+
+    func reset() {
+        phase = 0.0
+        prevSample = 0.0
+        initialized = false
+    }
+
+    func convertTo16kHzInt16Data(_ buffer: AVAudioPCMBuffer) -> Data? {
+        let frameCount = Int(buffer.frameLength)
+        let format = buffer.format
+        let srcRate = format.sampleRate
+        let channels = Int(format.channelCount)
+        guard frameCount > 0, srcRate > 0, channels > 0 else { return nil }
+
+        let targetRate = ActorConstants.sampleRate
+        let step = srcRate / targetRate
+
+        var mono = [Float](repeating: 0, count: frameCount)
+        if format.commonFormat == .pcmFormatFloat32, let channelData = buffer.floatChannelData {
+            if format.isInterleaved {
+                let src = channelData[0]
+                let invCh = 1.0 / Float(channels)
+                for i in 0..<frameCount {
+                    var sum: Float = 0
+                    let base = i * channels
+                    for c in 0..<channels { sum += src[base + c] }
+                    mono[i] = sum * invCh
+                }
+            } else if channels == 1 {
+                let src = channelData[0]
+                for i in 0..<frameCount { mono[i] = src[i] }
+            } else {
+                let invCh = 1.0 / Float(channels)
+                for i in 0..<frameCount {
+                    var sum: Float = 0
+                    for c in 0..<channels { sum += channelData[c][i] }
+                    mono[i] = sum * invCh
+                }
+            }
+        } else if format.commonFormat == .pcmFormatInt16, let channelData = buffer.int16ChannelData {
+            let scale: Float = 1.0 / 32768.0
+            if format.isInterleaved {
+                let src = channelData[0]
+                let invCh = scale / Float(channels)
+                for i in 0..<frameCount {
+                    var sum: Float = 0
+                    let base = i * channels
+                    for c in 0..<channels { sum += Float(src[base + c]) }
+                    mono[i] = sum * invCh
+                }
+            } else if channels == 1 {
+                let src = channelData[0]
+                for i in 0..<frameCount { mono[i] = Float(src[i]) * scale }
+            } else {
+                let invCh = scale / Float(channels)
+                for i in 0..<frameCount {
+                    var sum: Float = 0
+                    for c in 0..<channels { sum += Float(channelData[c][i]) }
+                    mono[i] = sum * invCh
+                }
+            }
+        } else {
+            return nil
+        }
+
+        if !initialized {
+            prevSample = mono[0]
+            initialized = true
+        }
+
+        let estimatedOut = Int(Double(frameCount) / step) + 4
+        var outBytes = [UInt8]()
+        outBytes.reserveCapacity(estimatedOut * 2)
+
+        var pos = phase
+        let maxPos = Double(frameCount)
+        while pos < maxPos {
+            let idx = Int(floor(pos))
+            let frac = Float(pos - Double(idx))
+            let s0: Float = idx <= 0 ? prevSample : mono[idx - 1]
+            let s1: Float = idx < frameCount ? mono[idx] : mono[frameCount - 1]
+            let interp = s0 + (s1 - s0) * frac
+            let clamped = max(-1.0, min(1.0, interp))
+            let intVal = Int16(clamped * 32767.0)
+            let bits = UInt16(bitPattern: intVal)
+            outBytes.append(UInt8(bits & 0xFF))
+            outBytes.append(UInt8((bits >> 8) & 0xFF))
+            pos += step
+        }
+
+        phase = pos - maxPos
+        prevSample = mono[frameCount - 1]
+        return outBytes.isEmpty ? nil : Data(outBytes)
+    }
+}
+
 final class IosUdpAudioBridge {
     private let hostIp: String
     private let port: UInt16
@@ -2105,25 +2554,28 @@ final class IosUdpAudioBridge {
     private var usedBoundPort = true
     private let cipher: UdpAudioCipher
     private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
-    // Wire format for network packets (16kHz mono Int16 PCM)
-    private let wirePcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: ActorConstants.sampleRate, channels: 1, interleaved: true)!
-    // Standard Float32 format for AVAudioPlayerNode -> mainMixerNode (reliable on every iPhone route)
+    private var sourceNode: AVAudioSourceNode?
+    private let jitterBuffer = PcmJitterRingBuffer()
+    private let micResampler = PcmMicResampler()
+    // Standard Float32 format for AVAudioSourceNode -> mainMixerNode (continuous CoreAudio SRC)
     private let playbackFormat = AVAudioFormat(standardFormatWithSampleRate: ActorConstants.sampleRate, channels: 1)!
     private var txSeq: UInt32 = 0
     private var isMuted: Bool
     private var isAecEnabled: Bool
+    private var useNodeVoiceProcessing: Bool
     private var isSpeakerOn: Bool
     private var running = false
+    private var sourceAttached = false
     private var micTapInstalled = false
     private var firstPacketReported = false
-    private var playbackPrimed = false
-    private var queuedBuffers = 0
-    private let minPrebufferFrames = 2 // 40ms jitter cushion for fast start without stuttering
-    private let maxQueuedBuffers = 10  // 200ms cap prevents latency drift during packet bursts
-    private var txResidualBuffer = Data() // Accumulates partial mic tap buffers so ZERO samples are dropped
-    private let stateLock = NSLock()
+    private var txMicCallbacks: Int = 0
+    private var micHealthAttempts: Int = 0
+    private var micHealthTimer: DispatchSourceTimer?
+    private var txResidualBuffer = Data()
+    private var observers: [NSObjectProtocol] = []
+    private let stateLock = UnfairLock()
     private let onFirstPacketReceived: (() -> Void)?
+    private let onAudioWarning: ((String) -> Void)?
 
     init(
         hostIp: String,
@@ -2132,7 +2584,8 @@ final class IosUdpAudioBridge {
         speakerOn: Bool,
         muted: Bool,
         aecEnabled: Bool,
-        onFirstPacketReceived: (() -> Void)? = nil
+        onFirstPacketReceived: (() -> Void)? = nil,
+        onAudioWarning: ((String) -> Void)? = nil
     ) {
         self.hostIp = hostIp
         self.port = port
@@ -2140,8 +2593,10 @@ final class IosUdpAudioBridge {
         self.cipher = UdpAudioCipher(authToken: sessionToken)
         self.isMuted = muted
         self.isAecEnabled = aecEnabled
+        self.useNodeVoiceProcessing = aecEnabled
         self.isSpeakerOn = speakerOn
         self.onFirstPacketReceived = onFirstPacketReceived
+        self.onAudioWarning = onAudioWarning
         configureAudioSession(speakerOn: speakerOn)
     }
 
@@ -2168,9 +2623,9 @@ final class IosUdpAudioBridge {
     func setAecEnabled(_ enabled: Bool) {
         stateLock.lock()
         self.isAecEnabled = enabled
+        self.useNodeVoiceProcessing = enabled
         let active = self.running
         stateLock.unlock()
-        // Avoid toggling voice processing mid-call when engine is actively streaming unless restarting
         if active && !engine.isRunning {
             try? engine.inputNode.setVoiceProcessingEnabled(enabled)
         }
@@ -2184,22 +2639,21 @@ final class IosUdpAudioBridge {
         try? session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
     }
 
-    /// Re-activates engine after CallKit finishes activating its managed AVAudioSession.
+    /// Re-activates engine after CallKit activation or route changes and ensures the mic tap is live.
     func ensureEngineRunning(speakerOn: Bool) {
         stateLock.lock()
         let active = running
         self.isSpeakerOn = speakerOn
-        let hasAudio = queuedBuffers >= 1 || playbackPrimed
         stateLock.unlock()
         guard active else { return }
+
         configureAudioSession(speakerOn: speakerOn)
+        attachSourceNodeIfNeeded()
         if !engine.isRunning {
+            engine.prepare()
             try? engine.start()
         }
-        if hasAudio && !playerNode.isPlaying {
-            playerNode.play()
-        }
-        installMicTapIfReady(attempt: 0)
+        installMicTapIfReady(forceReinstall: false)
         sendSilenceKick()
     }
 
@@ -2210,24 +2664,28 @@ final class IosUdpAudioBridge {
             return
         }
         running = true
-        queuedBuffers = 0
-        playbackPrimed = false
         firstPacketReported = false
+        txMicCallbacks = 0
+        micHealthAttempts = 0
+        txResidualBuffer.removeAll(keepingCapacity: false)
         let speaker = isSpeakerOn
-        let aec = isAecEnabled
+        let nodeVp = useNodeVoiceProcessing
         stateLock.unlock()
 
+        jitterBuffer.reset()
+        micResampler.reset()
         configureAudioSession(speakerOn: speaker)
+        registerAudioObservers()
         startConnection()
 
-        // Configure voice processing BEFORE engine.start() so AVAudioEngine is never halted mid-stream
-        try? engine.inputNode.setVoiceProcessingEnabled(aec)
-        engine.attach(playerNode)
-        engine.connect(playerNode, to: engine.mainMixerNode, format: playbackFormat)
+        if nodeVp && engine.inputNode.inputFormat(forBus: 0).channelCount > 0 {
+            try? engine.inputNode.setVoiceProcessingEnabled(true)
+        }
+        attachSourceNodeIfNeeded()
+        engine.prepare()
         try? engine.start()
         receiveNextPacket()
 
-        // Send quick encrypted keepalive/silence packets so Android confirms this iPhone's UDP port
         sendSilenceKick()
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.12) { [weak self] in
             self?.sendSilenceKick()
@@ -2236,8 +2694,151 @@ final class IosUdpAudioBridge {
             self?.sendSilenceKick()
         }
 
-        // Attach microphone tap non-blockingly with short retry if input format isn't ready yet
-        installMicTapIfReady(attempt: 0)
+        installMicTapIfReady(forceReinstall: true)
+        startMicHealthWatchdog()
+    }
+
+    private func attachSourceNodeIfNeeded() {
+        stateLock.lock()
+        let alreadyAttached = sourceAttached
+        stateLock.unlock()
+        if alreadyAttached { return }
+
+        let jb = self.jitterBuffer
+        let node = AVAudioSourceNode(format: playbackFormat) { _, _, frameCount, audioBufferList -> OSStatus in
+            let ablPointer = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard let outBuf = ablPointer.first,
+                  let dst = outBuf.mData?.assumingMemoryBound(to: Float.self) else {
+                return noErr
+            }
+            jb.render(into: dst, frameCount: Int(frameCount))
+            return noErr
+        }
+        self.sourceNode = node
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: playbackFormat)
+
+        stateLock.lock()
+        sourceAttached = true
+        stateLock.unlock()
+    }
+
+    private func registerAudioObservers() {
+        removeAudioObservers()
+        let nc = NotificationCenter.default
+        let configObs = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            self?.handleEngineOrRouteChanged(reinstallMic: true)
+        }
+        let routeObs = nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.handleEngineOrRouteChanged(reinstallMic: true)
+        }
+        let interruptObs = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self,
+                  let typeVal = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeVal),
+                  type == .ended else { return }
+            self.handleEngineOrRouteChanged(reinstallMic: true)
+        }
+        observers = [configObs, routeObs, interruptObs]
+    }
+
+    private func removeAudioObservers() {
+        let nc = NotificationCenter.default
+        for obs in observers {
+            nc.removeObserver(obs)
+        }
+        observers.removeAll()
+    }
+
+    private func handleEngineOrRouteChanged(reinstallMic: Bool) {
+        stateLock.lock()
+        let active = running
+        let speaker = isSpeakerOn
+        stateLock.unlock()
+        guard active else { return }
+
+        configureAudioSession(speakerOn: speaker)
+        attachSourceNodeIfNeeded()
+        if reinstallMic {
+            installMicTapIfReady(forceReinstall: true)
+        }
+        if !engine.isRunning {
+            engine.prepare()
+            try? engine.start()
+        }
+    }
+
+    private func startMicHealthWatchdog() {
+        micHealthTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 1.2, repeating: 1.5)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let active = self.running
+            let muted = self.isMuted
+            let callbacks = self.txMicCallbacks
+            let attempts = self.micHealthAttempts
+            let speaker = self.isSpeakerOn
+            let usingVp = self.useNodeVoiceProcessing
+            if active && !muted && callbacks == 0 {
+                self.micHealthAttempts += 1
+            }
+            self.stateLock.unlock()
+
+            guard active else {
+                self.micHealthTimer?.cancel()
+                self.micHealthTimer = nil
+                return
+            }
+            if callbacks > 0 || muted {
+                return
+            }
+            if attempts >= 6 {
+                return
+            }
+            if AVAudioSession.sharedInstance().recordPermission == .denied {
+                self.onAudioWarning?("Allow Microphone in iPhone Settings to send voice.")
+                return
+            }
+            // If inputNode.setVoiceProcessingEnabled(true) stalled the mic tap on this iOS build/CallKit session,
+            // fall back cleanly to AVAudioSession .voiceChat hardware AEC so the mic always transmits.
+            if attempts == 2 && usingVp {
+                self.stateLock.lock()
+                self.useNodeVoiceProcessing = false
+                self.stateLock.unlock()
+                self.restartEngineWithoutNodeVoiceProcessing(speakerOn: speaker)
+                return
+            }
+            self.configureAudioSession(speakerOn: speaker)
+            self.installMicTapIfReady(forceReinstall: true)
+            if !self.engine.isRunning {
+                self.engine.prepare()
+                try? self.engine.start()
+            }
+        }
+        self.micHealthTimer = timer
+        timer.resume()
+    }
+
+    private func restartEngineWithoutNodeVoiceProcessing(speakerOn: Bool) {
+        stateLock.lock()
+        let active = running
+        stateLock.unlock()
+        guard active else { return }
+
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        try? engine.inputNode.setVoiceProcessingEnabled(false)
+        micResampler.reset()
+        configureAudioSession(speakerOn: speakerOn)
+        attachSourceNodeIfNeeded()
+        engine.prepare()
+        try? engine.start()
+        stateLock.lock()
+        micTapInstalled = false
+        stateLock.unlock()
+        installMicTapIfReady(forceReinstall: true)
     }
 
     private func startConnection() {
@@ -2264,65 +2865,51 @@ final class IosUdpAudioBridge {
         connection.start(queue: .global(qos: .userInteractive))
     }
 
-    private func installMicTapIfReady(attempt: Int) {
+    private func installMicTapIfReady(forceReinstall: Bool) {
+        guard AVAudioSession.sharedInstance().recordPermission == .granted else {
+            if AVAudioSession.sharedInstance().recordPermission == .denied {
+                onAudioWarning?("Allow Microphone in iPhone Settings to send voice.")
+            }
+            return
+        }
+
         stateLock.lock()
         let active = running
         let alreadyInstalled = micTapInstalled
-        let hasAudio = queuedBuffers >= 1 || playbackPrimed
         stateLock.unlock()
-        guard active, !alreadyInstalled else { return }
+        guard active else { return }
+        if alreadyInstalled && !forceReinstall { return }
 
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0,
-              inputFormat.channelCount > 0,
-              let converter = AVAudioConverter(from: inputFormat, to: wirePcmFormat) else {
-            if attempt < 4 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    self?.installMicTapIfReady(attempt: attempt + 1)
-                }
-            }
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             return
         }
 
+        input.removeTap(onBus: 0)
+        micResampler.reset()
         stateLock.lock()
-        if !running || micTapInstalled {
-            stateLock.unlock()
-            return
-        }
         micTapInstalled = true
         stateLock.unlock()
 
-        input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 512, format: inputFormat) { [weak self] buffer, _ in
+        // Passing format: nil lets CoreAudio match the live node format cleanly across VPIO/route changes
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             guard let self else { return }
             self.stateLock.lock()
             let shouldSend = self.running && !self.isMuted
+            if self.running {
+                self.txMicCallbacks &+= 1
+            }
             self.stateLock.unlock()
             guard shouldSend else { return }
-            let frameCapacity = AVAudioFrameCount(Double(buffer.frameLength) * (ActorConstants.sampleRate / inputFormat.sampleRate)) + 16
-            guard let converted = AVAudioPCMBuffer(pcmFormat: self.wirePcmFormat, frameCapacity: frameCapacity) else { return }
-            var error: NSError?
-            var consumed = false
-            converter.convert(to: converted, error: &error) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return buffer
+            if let pcm16 = self.micResampler.convertTo16kHzInt16Data(buffer) {
+                self.sendPcmData(pcm16)
             }
-            guard error == nil, let ch = converted.int16ChannelData else { return }
-            let data = Data(bytes: ch[0], count: Int(converted.frameLength) * 2)
-            self.sendPcmData(data)
         }
 
         if !engine.isRunning {
+            engine.prepare()
             try? engine.start()
-        }
-        if hasAudio && !playerNode.isPlaying {
-            playerNode.play()
         }
     }
 
@@ -2343,13 +2930,21 @@ final class IosUdpAudioBridge {
         }
         running = false
         micTapInstalled = false
-        playbackPrimed = false
-        queuedBuffers = 0
+        sourceAttached = false
         txResidualBuffer.removeAll(keepingCapacity: false)
         stateLock.unlock()
+
+        micHealthTimer?.cancel()
+        micHealthTimer = nil
+        removeAudioObservers()
         engine.inputNode.removeTap(onBus: 0)
-        playerNode.stop()
         engine.stop()
+        if let node = sourceNode {
+            engine.detach(node)
+            sourceNode = nil
+        }
+        jitterBuffer.reset()
+        micResampler.reset()
         connection.cancel()
         try? AVAudioSession.sharedInstance().setActive(false)
     }
@@ -2386,61 +2981,18 @@ final class IosUdpAudioBridge {
             let stillActive = self.running && self.connection === activeConn
             self.stateLock.unlock()
             guard stillActive else { return }
-            if let data, let (_, pcm) = self.cipher.decryptFrame(data), pcm.count >= 2 {
+            if let data, let (seq, pcm) = self.cipher.decryptFrame(data), pcm.count >= 2 {
                 var reportFirst = false
                 self.stateLock.lock()
                 if !self.firstPacketReported {
                     self.firstPacketReported = true
                     reportFirst = true
                 }
-                let backlog = self.queuedBuffers
                 self.stateLock.unlock()
                 if reportFirst {
                     self.onFirstPacketReceived?()
                 }
-                if backlog < self.maxQueuedBuffers {
-                    let sampleCount = pcm.count / 2
-                    if let buffer = AVAudioPCMBuffer(pcmFormat: self.playbackFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
-                       let floatChannel = buffer.floatChannelData {
-                        buffer.frameLength = AVAudioFrameCount(sampleCount)
-                        let dst = floatChannel[0]
-                        pcm.withUnsafeBytes { rawPtr in
-                            for i in 0..<sampleCount {
-                                let lo = UInt16(rawPtr[i * 2])
-                                let hi = UInt16(rawPtr[i * 2 + 1]) << 8
-                                let sample = Int16(bitPattern: lo | hi)
-                                dst[i] = Float(sample) / 32768.0
-                            }
-                        }
-                        var shouldStartPlay = false
-                        var currentQueued = 0
-                        self.stateLock.lock()
-                        self.queuedBuffers += 1
-                        currentQueued = self.queuedBuffers
-                        if !self.playbackPrimed && self.queuedBuffers >= self.minPrebufferFrames {
-                            self.playbackPrimed = true
-                            shouldStartPlay = true
-                        }
-                        self.stateLock.unlock()
-                        if !self.engine.isRunning {
-                            try? self.engine.start()
-                        }
-                        self.playerNode.scheduleBuffer(buffer) { [weak self] in
-                            guard let self else { return }
-                            self.stateLock.lock()
-                            if self.queuedBuffers > 0 {
-                                self.queuedBuffers -= 1
-                            }
-                            if self.queuedBuffers == 0 {
-                                self.playbackPrimed = false
-                            }
-                            self.stateLock.unlock()
-                        }
-                        if shouldStartPlay || (!self.playerNode.isPlaying && currentQueued >= 1) {
-                            self.playerNode.play()
-                        }
-                    }
-                }
+                self.jitterBuffer.push(seq: seq, pcm: pcm)
             }
             self.receiveNextPacket()
         }

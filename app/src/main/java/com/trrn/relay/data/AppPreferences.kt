@@ -171,6 +171,16 @@ class AppPreferences(context: Context) {
         prefs.edit().putString(KEY_RECENTS, json.encodeToString(updated)).apply()
     }
 
+    fun getRealDialerPackage(): String? = prefs.getString(KEY_REAL_DIALER_PKG, null)?.takeIf { it.isNotBlank() }
+
+    fun setRealDialerPackage(pkg: String?) {
+        if (pkg.isNullOrBlank()) {
+            prefs.edit().remove(KEY_REAL_DIALER_PKG).apply()
+        } else {
+            prefs.edit().putString(KEY_REAL_DIALER_PKG, pkg.trim()).apply()
+        }
+    }
+
     companion object {
         private const val KEY_ROLE = "selected_role"
         private const val KEY_DEVICE_ID = "device_id"
@@ -183,6 +193,7 @@ class AppPreferences(context: Context) {
         private const val KEY_SHARED_WIFI_SSIDS = "shared_wifi_ssids"
         private const val KEY_HOTSPOT_SSID = "fallback_hotspot_ssid"
         private const val KEY_HOTSPOT_PASS = "fallback_hotspot_pass"
+        private const val KEY_REAL_DIALER_PKG = "real_dialer_package"
         private const val KEY_SAVED_GW_IP = "saved_gateway_ip"
         private const val KEY_SAVED_GW_PORT = "saved_gateway_port"
         private const val KEY_SAVED_TERMINAL_TOKEN = "saved_terminal_token"

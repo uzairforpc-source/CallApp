@@ -195,9 +195,9 @@ fun GatewayDashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Auto-Reconnect Shared Wi-Fi / Hotspot", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("Auto Wi-Fi & Hotspot (No Bluetooth)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "When disconnected, turns Wi-Fi on and reconnects to your last shared Wi-Fi. If unavailable, opens Hotspot and signals iPhone over Bluetooth.",
+                                    "Turns Wi-Fi ON and connects to your saved Wi-Fi. If not found, opens Hotspot automatically so iPhone just joins it. When your saved Wi-Fi returns, turns Hotspot off and reconnects.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFF475569)
                                 )
@@ -273,7 +273,7 @@ fun GatewayDashboardScreen(
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Upgrade System Power Module (v1.8.2)")
+                            Text("Upgrade System Power Module (v1.8.6)")
                         }
                     }
                 }

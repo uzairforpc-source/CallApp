@@ -32,21 +32,20 @@ object ActualChecklistHelper {
         val moduleOk = hasHelperPermissions(context)
         val simOk = hasActiveSim(context)
         val permsOk = hasRuntimePermissions(context)
-        val bluetoothPermOk = hasBluetoothPermissions(context)
-        val bluetoothOn = isBluetoothEnabled(context)
-        val bluetoothOk = bluetoothPermOk && bluetoothOn
         val wifiPermOk = hasWifiAndLocationPermissions(context)
         val wifiOrHotspotOn = isWifiEnabled(context) || isHotspotActive()
         val wifiOk = wifiPermOk && wifiOrHotspotOn
         val bgOk = isBackgroundAlwaysAllowed(context)
-        val dialerOk = isDefaultDialer(context)
+        val dialerIsRelay = isDefaultDialer(context)
+        val iPhoneConnected = TelecomStateRegistry.isActorConnected
+        val dialerOk = rootOk || dialerIsRelay || !iPhoneConnected
 
         return listOf(
             SetupCheckItem(
                 id = "root",
                 title = "Root Access",
                 ok = rootOk,
-                fixHint = if (rootOk) "Root access is active (single persistent shell — no toast spam)." else "Open your root manager (Magisk) and allow Root access for Simple Call.",
+                fixHint = if (rootOk) "Root access is active (auto Wi-Fi/Hotspot & auto Default Phone switching enabled)." else "Open your root manager (Magisk) and allow Root access for Simple Call.",
                 actionLabel = if (rootOk) null else "Request Root"
             ),
             SetupCheckItem(
@@ -64,12 +63,13 @@ object ActualChecklistHelper {
             ),
             SetupCheckItem(
                 id = "dialer",
-                title = "Silent Background Calls",
+                title = "Auto Default Phone Switching",
                 ok = dialerOk,
-                fixHint = if (dialerOk) {
-                    "Calls run silently in the background without waking the screen or opening the dialer."
-                } else {
-                    "Set Simple Call as Default Phone so Actor calls stay hidden in the background."
+                fixHint = when {
+                    dialerIsRelay && iPhoneConnected -> "Simple Call is default while iPhone is connected (restores your real Phone app on disconnect)."
+                    !dialerIsRelay && rootOk -> "Your real Phone app is active right now — automatically switches to Simple Call when iPhone connects."
+                    dialerIsRelay && !iPhoneConnected -> "Waiting to restore your real Phone app as default."
+                    else -> "Grant Root so Simple Call can switch Default Phone automatically on connect/disconnect."
                 },
                 actionLabel = if (dialerOk) null else "Set Silent Dialer"
             ),
@@ -90,21 +90,6 @@ object ActualChecklistHelper {
                     "Missing: ${missingRuntimePermissions(context).joinToString(", ") { shortPermName(it) }}."
                 },
                 actionLabel = if (permsOk) null else "Allow Permissions"
-            ),
-            SetupCheckItem(
-                id = "bluetooth",
-                title = "Bluetooth Auto-Wake & Hotspot Signal",
-                ok = bluetoothOk,
-                fixHint = when {
-                    !bluetoothPermOk -> "Grant Bluetooth permissions so this phone can signal your Actor iPhone."
-                    !bluetoothOn -> "Bluetooth is off — turn it on for auto-wake and Hotspot signaling."
-                    else -> "Bluetooth is on and ready to signal your Actor iPhone."
-                },
-                actionLabel = when {
-                    !bluetoothPermOk -> "Allow Bluetooth"
-                    !bluetoothOn -> "Turn On BT"
-                    else -> null
-                }
             ),
             SetupCheckItem(
                 id = "wifi",
@@ -286,7 +271,7 @@ object ActualChecklistHelper {
     fun grantAllRuntimePermissionsViaRoot(context: Context) {
         if (!RootShell.hasRoot()) return
         val pkg = context.packageName
-        val allPerms = (requiredRuntimePermissions() + requiredBluetoothPermissions() + requiredWifiAndLocationPermissions()).distinct()
+        val allPerms = (requiredRuntimePermissions() + requiredWifiAndLocationPermissions()).distinct()
         val script = buildString {
             allPerms.forEach { perm ->
                 append("pm grant $pkg $perm >/dev/null 2>&1 || true; ")
@@ -374,10 +359,10 @@ object ActualChecklistHelper {
         val prop = """
             id=trrn_relay_gateway
             name=Simple Call System Power Module
-            version=v1.8.2
-            versionCode=15
+            version=v1.8.6
+            versionCode=19
             author=Simple Call
-            description=Magisk/KernelSU/APatch priv-app module granting call audio capture/routing, virtual 3.5mm routing, Bluetooth/Wi-Fi permissions, auto-start on boot, and easy in-place APK updates.
+            description=Magisk/KernelSU/APatch priv-app module granting call audio capture/routing, virtual 3.5mm routing, auto-start on boot, and easy in-place APK updates.
         """.trimIndent()
         val privXml = """
             <?xml version="1.0" encoding="utf-8"?>
@@ -407,11 +392,10 @@ object ActualChecklistHelper {
             cmd appops set "${'$'}PKG" CALL_PHONE allow >/dev/null 2>&1 || true
             cmd appops set "${'$'}PKG" SEND_SMS allow >/dev/null 2>&1 || true
             cmd appops set "${'$'}PKG" RECEIVE_SMS allow >/dev/null 2>&1 || true
-            for PERM in android.permission.RECORD_AUDIO android.permission.READ_PHONE_STATE android.permission.CALL_PHONE android.permission.ANSWER_PHONE_CALLS android.permission.READ_CALL_LOG android.permission.RECEIVE_SMS android.permission.READ_SMS android.permission.SEND_SMS android.permission.READ_CONTACTS android.permission.POST_NOTIFICATIONS android.permission.BLUETOOTH_SCAN android.permission.BLUETOOTH_CONNECT android.permission.BLUETOOTH_ADVERTISE android.permission.ACCESS_COARSE_LOCATION android.permission.ACCESS_FINE_LOCATION android.permission.NEARBY_WIFI_DEVICES; do
+            for PERM in android.permission.RECORD_AUDIO android.permission.READ_PHONE_STATE android.permission.CALL_PHONE android.permission.ANSWER_PHONE_CALLS android.permission.READ_CALL_LOG android.permission.RECEIVE_SMS android.permission.READ_SMS android.permission.SEND_SMS android.permission.READ_CONTACTS android.permission.POST_NOTIFICATIONS android.permission.ACCESS_COARSE_LOCATION android.permission.ACCESS_FINE_LOCATION android.permission.NEARBY_WIFI_DEVICES; do
               pm grant "${'$'}PKG" "${'$'}PERM" >/dev/null 2>&1 || true
             done
-            cmd role add-role-holder android.app.role.DIALER "${'$'}PKG" >/dev/null 2>&1 || telecom set-default-dialer "${'$'}PKG" >/dev/null 2>&1 || true
-            am start-foreground-service -n "${'$'}PKG/.gateway.GatewayForegroundService" >/dev/null 2>&1 || true
+            am start-foreground-service -n "${'$'}PKG/.gateway.GatewayForegroundService" >/dev/null 2>&1 || am startservice -n "${'$'}PKG/.gateway.GatewayForegroundService" >/dev/null 2>&1 || true
         """.trimIndent()
 
         val script = """
@@ -433,7 +417,7 @@ EOF
 
         val res = RootShell.exec(script, timeoutMs = 20_000L)
         return if (res.ok) {
-            true to "System Power Module v1.8.2 installed! Reboot once to activate new permissions."
+            true to "System Power Module v1.8.6 installed! Reboot once to activate."
         } else {
             false to "Could not install module: ${res.output.ifBlank { "Root permission denied" }}"
         }

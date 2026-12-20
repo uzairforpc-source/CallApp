@@ -145,12 +145,13 @@ class GatewayAudioBridge(
 
             val routed = track.setPreferredDevice(report.telephonyOutputDevice)
             if (!routed) {
-                onDiagnostic("WARN: AudioTrack.setPreferredDevice(TYPE_TELEPHONY) returned false on this HAL.")
+                onDiagnostic("WARN: AudioTrack.setPreferredDevice(TYPE_TELEPHONY) returned false — releasing track to prevent internal speaker leak.")
+                runCatching { track.release() }
             } else {
                 onDiagnostic("AudioTrack routed to TYPE_TELEPHONY (${report.telephonyOutputDevice.id}, buf=${minTrackBuf}B).")
+                track.play()
+                audioTrack = track
             }
-            track.play()
-            audioTrack = track
         } else {
             onDiagnostic("WARN: Skipping TYPE_TELEPHONY AudioTrack injection; HAL does not expose telephony output sink.")
         }

@@ -69,11 +69,6 @@ class MainActivity : ComponentActivity() {
                             add(Manifest.permission.POST_NOTIFICATIONS)
                             add(Manifest.permission.NEARBY_WIFI_DEVICES)
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            add(Manifest.permission.BLUETOOTH_SCAN)
-                            add(Manifest.permission.BLUETOOTH_CONNECT)
-                            add(Manifest.permission.BLUETOOTH_ADVERTISE)
-                        }
                         add(Manifest.permission.ACCESS_COARSE_LOCATION)
                         add(Manifest.permission.ACCESS_FINE_LOCATION)
                         if (role == AppRole.GATEWAY) {
@@ -165,19 +160,6 @@ class MainActivity : ComponentActivity() {
                                     }
                                     "permissions" -> {
                                         requestPermissionsForRole(AppRole.GATEWAY)
-                                    }
-                                    "bluetooth" -> {
-                                        if (!ActualChecklistHelper.hasBluetoothPermissions(this@MainActivity)) {
-                                            requestPermissionsForRole(AppRole.GATEWAY)
-                                        } else {
-                                            Thread {
-                                                val (_, msg) = ActualChecklistHelper.enableBluetoothViaRootOrSettings(this@MainActivity)
-                                                runOnUiThread {
-                                                    gatewayService?.setStatusNote(msg)
-                                                    gatewayService?.refreshChecklist()
-                                                }
-                                            }.start()
-                                        }
                                     }
                                     "wifi" -> {
                                         if (!ActualChecklistHelper.hasWifiAndLocationPermissions(this@MainActivity)) {

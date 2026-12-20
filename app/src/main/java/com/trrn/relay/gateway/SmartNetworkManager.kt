@@ -10,24 +10,21 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Root-powered Wi-Fi & Hotspot auto-recovery for the Actual Android phone:
- * - Remembers every Wi-Fi SSID that successfully connected both phones (last one first).
- * - When paired but disconnected:
- *   1. Turns Wi-Fi ON if off (`svc wifi enable`).
- *   2. Force-connects to the last/saved shared Wi-Fi network if visible.
- *   3. If none of the saved shared Wi-Fi networks are available, enables Mobile Hotspot
- *      and signals the Actor iPhone over Bluetooth LE ("HS:<ssid>") to connect.
- *   4. While running fallback Hotspot (and still disconnected), periodically checks if
- *      a saved shared Wi-Fi network returned; if found, stops Hotspot and reconnects to it.
- * - Never drops or switches networks while the Actor iPhone is actively connected!
+ * Simple root-powered Wi-Fi & Hotspot manager (no Bluetooth required):
+ * 1. Always turns Wi-Fi ON if it is off.
+ * 2. If connected to a Wi-Fi network (and iPhone connects, remembers it), stays on Wi-Fi and keeps Hotspot OFF.
+ * 3. If no Wi-Fi is connected / saved Wi-Fi is not found, turns Hotspot ON automatically so iPhone just joins it.
+ * 4. While Hotspot is ON (and not in an active call), checks if a saved Wi-Fi network is back in range;
+ *    if found, turns Hotspot OFF and reconnects to that Wi-Fi automatically.
  */
 class SmartNetworkManager(
     private val context: Context,
     private val prefs: AppPreferences,
     private val isActorConnected: () -> Boolean,
-    private val onHotspotSignalChanged: (Boolean, String) -> Unit,
+    private val isInActiveCall: () -> Boolean = { false },
     private val onStatusChanged: (String) -> Unit,
     private val onLog: (String) -> Unit
 ) {
@@ -36,11 +33,12 @@ class SmartNetworkManager(
     private val hotspotActive = AtomicBoolean(false)
     private var lastHotspotSwitchMs = 0L
     private var lastWifiRetryMs = 0L
+    private var lastWifiBackCheckMs = 0L
     private var disconnectedSinceMs = 0L
     @Volatile private var cachedRootSsid: String? = null
     @Volatile private var lastSsidNetworkEpoch: Int = -1
     @Volatile private var lastRootSsidCheckMs: Long = 0L
-    private val networkEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+    private val networkEpoch = AtomicInteger(0)
 
     fun onNetworkChanged() {
         networkEpoch.incrementAndGet()
@@ -49,7 +47,7 @@ class SmartNetworkManager(
     }
 
     @Volatile
-    var currentStatusNote: String = "Auto Wi-Fi/Hotspot ready"
+    var currentStatusNote: String = "Simple Wi-Fi / Hotspot ready"
         private set
 
     fun isFallbackHotspotActive(): Boolean = hotspotActive.get()
@@ -58,145 +56,141 @@ class SmartNetworkManager(
         if (monitorJob?.isActive == true) return
         monitorJob = scope.launch(Dispatchers.IO) {
             // Brief startup wait so existing Wi-Fi finishes associating after boot
-            delay(5_000L)
+            delay(4_000L)
+            hotspotActive.set(ActualChecklistHelper.isHotspotActive())
             while (isActive) {
-                if (!prefs.isGatewayBound() || !prefs.isAutoNetworkRecoveryEnabled()) {
-                    if (hotspotActive.get()) {
-                        onHotspotSignalChanged(false, "")
-                    }
-                    delay(12_000L)
+                if (!prefs.isAutoNetworkRecoveryEnabled()) {
+                    delay(10_000L)
                     continue
                 }
 
+                val savedSsids = prefs.getSharedWifiSsids()
+                val now = System.currentTimeMillis()
+                val hotspotNow = ActualChecklistHelper.isHotspotActive() || hotspotActive.get()
+                if (ActualChecklistHelper.isHotspotActive()) {
+                    hotspotActive.set(true)
+                }
+
+                // Connected to iPhone — remember Wi-Fi SSID and check only for saved Wi-Fi returning if idle on Hotspot
                 if (isActorConnected()) {
                     disconnectedSinceMs = 0L
-                    // Record the currently connected Wi-Fi SSID as a known shared network
                     val ssid = readCurrentWifiSsid()
                     if (!ssid.isNullOrBlank()) {
                         val before = prefs.getLastSharedWifiSsid()
                         prefs.rememberSharedWifiSsid(ssid)
                         if (before != ssid) {
-                            onLog("Remembered shared Wi-Fi: $ssid")
+                            onLog("Saved Wi-Fi: $ssid")
                         }
-                        updateStatus("Connected on shared Wi-Fi ($ssid)")
-                    } else if (hotspotActive.get()) {
-                        updateStatus("Connected via Hotspot")
+                        if (hotspotNow) {
+                            onLog("Connected on Wi-Fi ($ssid) — turning off Hotspot.")
+                            disableHotspotViaRoot()
+                            hotspotActive.set(false)
+                        }
+                        updateStatus("Connected on Wi-Fi ($ssid)")
+                    } else if (hotspotNow) {
+                        val hsSsid = prefs.getHotspotSsid()
+                        if (savedSsids.isNotEmpty() && !isInActiveCall() && now - lastWifiBackCheckMs > 30_000L) {
+                            lastWifiBackCheckMs = now
+                            val returningWifi = findVisibleSharedWifi(savedSsids)
+                            if (returningWifi != null) {
+                                onLog("Saved Wi-Fi '$returningWifi' is back — turning off Hotspot and connecting...")
+                                updateStatus("Switching back to Wi-Fi ($returningWifi)...")
+                                switchFromHotspotToWifi(returningWifi)
+                                delay(8_000L)
+                                continue
+                            }
+                        }
+                        updateStatus("Connected via Hotspot ($hsSsid)")
                     } else {
                         updateStatus("Connected")
                     }
-                    onHotspotSignalChanged(false, "")
-                    delay(15_000L)
+                    delay(12_000L)
                     continue
                 }
 
-                // Actor is paired but NOT currently connected — run recovery carefully
-                val savedSsids = prefs.getSharedWifiSsids()
-                val now = System.currentTimeMillis()
+                // Not connected to iPhone yet
                 if (disconnectedSinceMs == 0L) {
                     disconnectedSinceMs = now
                 }
 
-                if (hotspotActive.get()) {
-                    // Check every ~45s if a remembered shared Wi-Fi network is back in range
-                    if (savedSsids.isNotEmpty() && now - lastHotspotSwitchMs > 45_000L) {
-                        val visibleShared = findVisibleSharedWifi(savedSsids)
-                        if (visibleShared != null) {
-                            onLog("Saved shared Wi-Fi '$visibleShared' is back — turning off Hotspot and connecting...")
-                            updateStatus("Switching back to Wi-Fi ($visibleShared)...")
-                            disableHotspotViaRoot()
-                            onHotspotSignalChanged(false, "")
-                            hotspotActive.set(false)
-                            delay(2_000L)
-                            ensureWifiEnabledViaRoot()
-                            delay(2_500L)
-                            forceConnectWifiViaRoot(visibleShared)
-                            lastWifiRetryMs = System.currentTimeMillis()
-                            delay(10_000L)
+                // If Hotspot is already running, watch for a saved Wi-Fi network returning
+                if (hotspotNow) {
+                    hotspotActive.set(true)
+                    val hsSsid = prefs.getHotspotSsid()
+                    if (savedSsids.isNotEmpty() && now - lastWifiBackCheckMs > 25_000L) {
+                        lastWifiBackCheckMs = now
+                        val returningWifi = findVisibleSharedWifi(savedSsids)
+                        if (returningWifi != null) {
+                            onLog("Saved Wi-Fi '$returningWifi' is back — turning off Hotspot and connecting...")
+                            updateStatus("Switching back to Wi-Fi ($returningWifi)...")
+                            switchFromHotspotToWifi(returningWifi)
+                            delay(8_000L)
                             continue
                         }
-                        lastHotspotSwitchMs = now
                     }
-                    delay(10_000L)
-                    continue
-                }
-
-                // 1. Ensure Wi-Fi is ON
-                val wifiOn = wifiManager?.isWifiEnabled == true
-                if (!wifiOn) {
-                    onLog("Wi-Fi is off — turning it ON automatically via root...")
-                    updateStatus("Turning Wi-Fi ON...")
-                    ensureWifiEnabledViaRoot()
-                    delay(4_500L)
-                }
-
-                // 2. Check if already on a Wi-Fi network; NEVER rip phone off a working Wi-Fi while Actor may still be connecting
-                val currentSsid = readCurrentWifiSsid()
-                val alreadyOnShared = currentSsid != null && savedSsids.any { it.equals(currentSsid, ignoreCase = true) }
-
-                if (alreadyOnShared) {
-                    updateStatus("Waiting for Actor on $currentSsid")
-                    delay(10_000L)
-                    continue
-                }
-                if (currentSsid != null && savedSsids.isEmpty()) {
-                    // First connect on this device: stay on current Wi-Fi instead of interrupting with Hotspot
-                    updateStatus("Waiting for Actor on $currentSsid")
-                    delay(10_000L)
-                    continue
-                }
-                if (currentSsid != null && now - disconnectedSinceMs < 60_000L) {
-                    // Give Actor plenty of time to reconnect on the current Wi-Fi before switching networks
-                    updateStatus("Waiting for Actor on $currentSsid...")
+                    updateStatus("Hotspot ON ($hsSsid) — connect from iPhone")
                     delay(8_000L)
                     continue
                 }
 
-                if (savedSsids.isNotEmpty() && now - lastWifiRetryMs > 20_000L) {
-                    val target = findVisibleSharedWifi(savedSsids)
-                    if (target != null) {
-                        onLog("Trying saved shared Wi-Fi '$target' via root...")
-                        updateStatus("Connecting to saved Wi-Fi ($target)...")
-                        val triggered = forceConnectWifiViaRoot(target)
+                // 1. Always turn Wi-Fi ON if off
+                if (wifiManager?.isWifiEnabled != true) {
+                    onLog("Wi-Fi is off — turning Wi-Fi ON...")
+                    updateStatus("Turning Wi-Fi ON...")
+                    ensureWifiEnabledViaRoot()
+                    delay(5_000L)
+                }
+
+                // 2. If connected to a Wi-Fi network, stay on it and wait for iPhone
+                val currentSsid = readCurrentWifiSsid()
+                if (!currentSsid.isNullOrBlank()) {
+                    val isKnown = savedSsids.isEmpty() || savedSsids.any { it.equals(currentSsid, ignoreCase = true) }
+                    if (isKnown || now - disconnectedSinceMs < 25_000L) {
+                        updateStatus("On Wi-Fi ($currentSsid) — waiting for iPhone")
+                        delay(8_000L)
+                        continue
+                    }
+                }
+
+                // 3. Not connected to Wi-Fi yet — try any visible saved Wi-Fi first
+                if (savedSsids.isNotEmpty() && now - lastWifiRetryMs > 12_000L) {
+                    val visible = findVisibleSharedWifi(savedSsids)
+                    if (visible != null) {
+                        onLog("Found saved Wi-Fi '$visible' — connecting...")
+                        updateStatus("Connecting to Wi-Fi ($visible)...")
+                        val triggered = forceConnectWifiViaRoot(visible)
                         lastWifiRetryMs = now
                         if (triggered) {
-                            delay(10_000L)
-                            if (isActorConnected()) continue
+                            delay(8_000L)
                             val afterSsid = readCurrentWifiSsid()
-                            if (afterSsid != null && savedSsids.any { it.equals(afterSsid, ignoreCase = true) }) {
-                                updateStatus("Waiting for Actor on $afterSsid")
+                            if (!afterSsid.isNullOrBlank()) {
+                                updateStatus("On Wi-Fi ($afterSsid) — waiting for iPhone")
                                 continue
                             }
                         }
+                    } else {
+                        lastWifiRetryMs = now
                     }
                 }
 
-                // 3. No Wi-Fi connected (or disconnected > 60s with no saved shared Wi-Fi) — open Hotspot & signal iPhone via BLE
-                if (ActualChecklistHelper.isHotspotActive()) {
-                    hotspotActive.set(true)
-                    onHotspotSignalChanged(true, prefs.getHotspotSsid().take(12))
-                    updateStatus("Hotspot active (${prefs.getHotspotSsid()}) — signaling iPhone via Bluetooth")
-                    delay(10_000L)
-                    continue
-                }
-                if ((currentSsid == null && now - disconnectedSinceMs > 20_000L) ||
-                    (savedSsids.isNotEmpty() && now - disconnectedSinceMs > 75_000L)) {
-                    if (now - lastHotspotSwitchMs > 30_000L) {
-                        val hsSsid = prefs.getHotspotSsid()
-                        val hsPass = prefs.getHotspotPassword()
-                        onLog("Saved Wi-Fi unavailable — opening Hotspot ($hsSsid) & signaling Actor via Bluetooth...")
-                        updateStatus("Hotspot active ($hsSsid) — signaling iPhone via Bluetooth")
-                        val ok = enableHotspotViaRoot(hsSsid, hsPass)
-                        lastHotspotSwitchMs = System.currentTimeMillis()
-                        if (ok) {
-                            hotspotActive.set(true)
-                            onHotspotSignalChanged(true, hsSsid.take(12))
-                        } else {
-                            updateStatus("Could not start Hotspot automatically on this ROM")
-                        }
+                // 4. Still no Wi-Fi after ~12s — turn Hotspot ON so user just joins it from iPhone
+                if (now - disconnectedSinceMs >= 12_000L && now - lastHotspotSwitchMs > 20_000L) {
+                    val hsSsid = prefs.getHotspotSsid()
+                    val hsPass = prefs.getHotspotPassword()
+                    onLog("Wi-Fi not found — turning Hotspot ON ($hsSsid)...")
+                    updateStatus("Starting Hotspot ($hsSsid)...")
+                    val ok = enableHotspotViaRoot(hsSsid, hsPass)
+                    lastHotspotSwitchMs = System.currentTimeMillis()
+                    lastWifiBackCheckMs = System.currentTimeMillis()
+                    if (ok) {
+                        hotspotActive.set(true)
+                        updateStatus("Hotspot ON ($hsSsid) — connect from iPhone")
+                    } else {
+                        updateStatus("Could not turn Hotspot ON automatically on this phone")
                     }
                 }
 
-                delay(10_000L)
+                delay(6_000L)
             }
         }
     }
@@ -204,13 +198,21 @@ class SmartNetworkManager(
     fun stop() {
         monitorJob?.cancel()
         monitorJob = null
-        if (hotspotActive.getAndSet(false)) {
-            onHotspotSignalChanged(false, "")
-        }
+    }
+
+    private suspend fun switchFromHotspotToWifi(targetSsid: String) {
+        disableHotspotViaRoot()
+        hotspotActive.set(false)
+        delay(1_500L)
+        ensureWifiEnabledViaRoot()
+        delay(2_000L)
+        forceConnectWifiViaRoot(targetSsid)
+        lastWifiRetryMs = System.currentTimeMillis()
+        disconnectedSinceMs = System.currentTimeMillis()
     }
 
     fun readCurrentWifiSsid(): String? {
-        // 1. Try standard WifiManager first (zero root / zero toast when Location permission is granted)
+        // 1. Standard WifiManager first (zero root / zero toast)
         val fromApi = runCatching {
             @Suppress("DEPRECATION")
             val info = wifiManager?.connectionInfo
@@ -224,10 +226,9 @@ class SmartNetworkManager(
             return fromApi
         }
 
-        // 2. Reuse cached result (even null) if network hasn't changed recently (prevents repeated root calls)
         val epoch = networkEpoch.get()
         val nowMs = System.currentTimeMillis()
-        if (lastSsidNetworkEpoch == epoch && (cachedRootSsid != null || nowMs - lastRootSsidCheckMs < 60_000L)) {
+        if (lastSsidNetworkEpoch == epoch && (cachedRootSsid != null || nowMs - lastRootSsidCheckMs < 30_000L)) {
             return cachedRootSsid
         }
         if (wifiManager?.isWifiEnabled != true) {
@@ -237,7 +238,6 @@ class SmartNetworkManager(
             return null
         }
 
-        // 3. Root fallback via single persistent RootShell
         val fromRoot = runCatching {
             val out = runSu("cmd wifi status 2>/dev/null || dumpsys wifi 2>/dev/null | grep -m1 'SSID:'")
             val regex = Regex("""SSID:\s*"?([^",\n\r]+)"?""")
@@ -270,7 +270,6 @@ class SmartNetworkManager(
 
     private fun forceConnectWifiViaRoot(ssid: String): Boolean {
         val safeSsid = ssid.replace("'", "'\"'\"'")
-        // Look up the existing saved networkId so we can select it via wpa_cli without needing the password
         val listOut = runSu("cmd wifi list-networks 2>/dev/null")
         val tokenRegex = Regex("(?i)(?:^|\\s|\")" + Regex.escape(ssid) + "(?:\\s|\"|$)")
         val netId = listOut.lines().firstOrNull { line ->
@@ -295,12 +294,13 @@ class SmartNetworkManager(
         val cmd = if (password.length >= 8) {
             "cmd wifi start-softap '$safeSsid' wpa2 '$safePass' 2>/dev/null || cmd connectivity start-tethering wifi 2>/dev/null"
         } else {
-            "cmd wifi start-softap '$safeSsid' open 2>/dev/null || cmd connectivity start-tethering wifi 2>/dev/null"
+            // Prefer the phone's own configured Hotspot first before falling back to an open SoftAP
+            "cmd connectivity start-tethering wifi 2>/dev/null || cmd wifi start-softap '$safeSsid' open 2>/dev/null"
         }
         val out = runSu(cmd)
-        // Double-check whether softap/tethering interface came up
         val status = runSu("cmd wifi status 2>/dev/null; ip addr show 2>/dev/null | grep -E 'ap0|wlan1|swlan0|softap'")
-        return status.contains("ap0") || status.contains("wlan1") || status.contains("swlan0") ||
+        return ActualChecklistHelper.isHotspotActive() ||
+            status.contains("ap0") || status.contains("wlan1") || status.contains("swlan0") ||
             status.contains("softap", ignoreCase = true) ||
             out.contains("started", ignoreCase = true) ||
             out.contains("success", ignoreCase = true)
