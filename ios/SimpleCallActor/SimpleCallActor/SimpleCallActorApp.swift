@@ -15,9 +15,6 @@ struct SimpleCallActorApp: App {
                         client.handleAppBecameActive()
                     }
                 }
-                .onOpenURL { url in
-                    client.handleIncomingUrl(url)
-                }
         }
     }
 }

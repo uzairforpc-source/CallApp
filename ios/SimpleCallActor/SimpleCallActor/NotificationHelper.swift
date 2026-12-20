@@ -14,6 +14,9 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
     static let smsMessageCategory = "TRRN_SMS_MESSAGE"
     static let actionReplySms = "TRRN_ACTION_REPLY_SMS"
 
+    static let otpMessageCategory = "TRRN_OTP_MESSAGE"
+    static let actionCopyOtp = "TRRN_ACTION_COPY_OTP"
+
     private static let ringtoneFileName = "trrn_ring.wav"
 
     var onAnswerFromNotification: (() -> Void)?
@@ -70,7 +73,19 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
             options: []
         )
 
-        center.setNotificationCategories([callCategory, smsCategory])
+        let copyOtp = UNNotificationAction(
+            identifier: Self.actionCopyOtp,
+            title: "Copy Code",
+            options: []
+        )
+        let otpCategory = UNNotificationCategory(
+            identifier: Self.otpMessageCategory,
+            actions: [copyOtp, reply],
+            intentIdentifiers: [],
+            options: []
+        )
+
+        center.setNotificationCategories([callCategory, smsCategory, otpCategory])
     }
 
     func requestAuthorization() {
@@ -248,20 +263,30 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().add(req)
     }
 
-    func notifySms(senderDisplay: String, senderAddress: String, body: String, simSlot: Int, badgeCount: Int = 0) {
+    func notifySms(senderDisplay: String, senderAddress: String, body: String, simSlot: Int, badgeCount: Int = 0, otp: DetectedOtp? = nil) {
         let content = UNMutableNotificationContent()
-        content.title = senderDisplay
-        content.subtitle = "Text Message · SIM \(simSlot + 1)"
+        if let otp {
+            content.title = "\(otp.brand) Code: \(otp.code)"
+            content.subtitle = otp.copiedAutomatically ? "Copied to clipboard · SIM \(simSlot + 1)" : "Verification Code · SIM \(simSlot + 1)"
+            content.categoryIdentifier = Self.otpMessageCategory
+        } else {
+            content.title = senderDisplay
+            content.subtitle = "Text Message · SIM \(simSlot + 1)"
+            content.categoryIdentifier = Self.smsMessageCategory
+        }
         content.body = body
         content.sound = .default
-        content.categoryIdentifier = Self.smsMessageCategory
         content.threadIdentifier = "sms-\(senderAddress)"
         content.interruptionLevel = .timeSensitive
-        content.userInfo = [
+        var info: [String: Any] = [
             "route": "messages",
             "address": senderAddress,
             "simSlot": simSlot
         ]
+        if let otp {
+            info["otpCode"] = otp.code
+        }
+        content.userInfo = info
         if badgeCount > 0 {
             content.badge = NSNumber(value: badgeCount)
         }
@@ -325,6 +350,12 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
             onAnswerFromNotification?()
         case Self.actionDecline:
             onDeclineFromNotification?()
+        case Self.actionCopyOtp:
+            if let code = info["otpCode"] as? String, !code.isEmpty {
+                DispatchQueue.main.async {
+                    UIPasteboard.general.string = code
+                }
+            }
         case Self.actionReplySms:
             if let textResp = response as? UNTextInputNotificationResponse {
                 let text = textResp.userText.trimmingCharacters(in: .whitespacesAndNewlines)

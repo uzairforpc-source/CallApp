@@ -37,12 +37,8 @@ struct ActorRootView: View {
                                 client.placeCall(number)
                             },
                             onMessage: { number in
-                                if client.isMessagesAppInstalled {
-                                    client.openMessagesApp(address: number)
-                                } else {
-                                    pendingSmsAddress = number
-                                    selectedTab = 3
-                                }
+                                pendingSmsAddress = number
+                                selectedTab = 3
                             }
                         )
                         .tabItem {
@@ -87,16 +83,6 @@ struct ActorRootView: View {
                         if let next {
                             selectedTab = next
                             client.requestedTab = nil
-                        }
-                    }
-                    .onChange(of: client.requestedDialNumber) { next in
-                        if let next, !next.isEmpty {
-                            dialNumber = next
-                            selectedTab = 2
-                            client.requestedDialNumber = nil
-                            if client.canPlaceCalls {
-                                client.placeCall(next)
-                            }
                         }
                     }
                 }
@@ -1020,6 +1006,8 @@ struct IosMessagesView: View {
     @Binding var openAddress: String?
 
     @State private var searchText = ""
+    @State private var showOtpOnly = false
+    @State private var copiedOtpId: String? = nil
     @State private var showCompose = false
     @State private var composeTo = ""
     @State private var composeBody = ""
@@ -1044,16 +1032,27 @@ struct IosMessagesView: View {
             .map { SmsThread(id: $0.key, address: $0.value.address, latest: $0.value, hasFailed: failedByKey[$0.key] ?? false) }
     }
 
+    private func threadContainsOtp(_ thread: SmsThread) -> Bool {
+        client.smsMessages.contains { msg in
+            let key = ActorClient.phoneMatchKey(msg.address)
+            let matchesThread = key.isEmpty ? (msg.address == thread.address) : (key == thread.id)
+            return matchesThread && msg.direction != "out" && OtpExtractor.extractCode(from: msg.body, sender: msg.address) != nil
+        }
+    }
+
     private var filteredThreads: [SmsThread] {
+        let base = showOtpOnly ? allThreads.filter { threadContainsOtp($0) } : allThreads
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return allThreads }
-        return allThreads.filter { thread in
+        guard !q.isEmpty else { return base }
+        return base.filter { thread in
             let name = client.contactName(for: thread.address) ?? ""
             if thread.address.localizedCaseInsensitiveContains(q) || name.localizedCaseInsensitiveContains(q) {
                 return true
             }
-            return client.smsMessages.contains {
-                ActorClient.phoneMatchKey($0.address) == thread.id && $0.body.localizedCaseInsensitiveContains(q)
+            return client.smsMessages.contains { msg in
+                let key = ActorClient.phoneMatchKey(msg.address)
+                let matchesThread = key.isEmpty ? (msg.address == thread.address) : (key == thread.id)
+                return matchesThread && msg.body.localizedCaseInsensitiveContains(q)
             }
         }
     }
@@ -1078,37 +1077,59 @@ struct IosMessagesView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if client.isMessagesAppInstalled {
+                if let otp = client.latestOtp {
                     HStack(spacing: 10) {
-                        Image(systemName: "message.fill")
-                            .foregroundColor(Color(red: 0.12, green: 0.75, blue: 0.30))
-                        Text("Standalone Messages app is installed")
-                            .font(.caption.weight(.medium))
-                            .foregroundColor(.primary)
+                        Image(systemName: "lock.shield.fill")
+                            .font(.title3)
+                            .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 6) {
+                                Text("\(otp.brand) OTP")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Text(otp.code)
+                                    .font(.subheadline.monospacedDigit().bold())
+                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                            }
+                            Text(copiedOtpId == otp.id || otp.copiedAutomatically ? "Copied to clipboard — ready to paste" : "Tap Copy to paste into your banking app")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
                         Spacer()
-                        Button("Open") {
-                            client.openMessagesApp()
+                        Button(copiedOtpId == otp.id ? "Copied" : "Copy") {
+                            client.copyOtp(otp.code)
+                            copiedOtpId = otp.id
                         }
                         .font(.caption.bold())
                         .buttonStyle(.borderedProminent)
                         .tint(Color(red: 0.12, green: 0.75, blue: 0.30))
+                        Button {
+                            client.dismissLatestOtp()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.bold())
+                                .foregroundColor(.secondary)
+                                .padding(4)
+                        }
+                        .accessibilityLabel("Dismiss OTP banner")
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 9)
                     .background(Color(red: 0.92, green: 0.99, blue: 0.94))
                 }
                 List {
                     if filteredThreads.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(searchText.isEmpty ? "No Synced Messages" : "No Matching Messages")
+                            Text(showOtpOnly ? "No Verification Codes" : (searchText.isEmpty ? "No Synced Messages" : "No Matching Messages"))
                                 .font(.headline)
-                            Text(searchText.isEmpty ? "All sent and received texts sync automatically from your Actual phone." : "Try another name, phone number, or word.")
+                            Text(showOtpOnly ? "Incoming JazzCash, Easypaisa, and banking OTPs will appear here." : (searchText.isEmpty ? "All sent and received texts sync automatically from your Actual phone." : "Try another name, phone number, or word."))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                         .padding(.vertical, 8)
                     } else {
                         ForEach(filteredThreads) { thread in
+                            let hasLatestOtp = thread.latest.direction != "out" && OtpExtractor.extractCode(from: thread.latest.body, sender: thread.latest.address) != nil
                             NavigationLink {
                                 IosSmsThreadView(client: client, address: thread.address)
                             } label: {
@@ -1117,7 +1138,7 @@ struct IosMessagesView: View {
                                         .fill(thread.hasFailed ? Color.red.opacity(0.16) : Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.18))
                                         .frame(width: 40, height: 40)
                                         .overlay(
-                                            Image(systemName: thread.hasFailed ? "exclamationmark" : (thread.latest.direction == "out" ? "arrow.up.right" : "arrow.down.left"))
+                                            Image(systemName: thread.hasFailed ? "exclamationmark" : (hasLatestOtp ? "key.fill" : (thread.latest.direction == "out" ? "arrow.up.right" : "arrow.down.left")))
                                                 .font(.caption.bold())
                                                 .foregroundColor(thread.hasFailed ? .red : Color(red: 0.08, green: 0.50, blue: 0.24))
                                         )
@@ -1126,6 +1147,15 @@ struct IosMessagesView: View {
                                             Text(client.contactName(for: thread.address) ?? thread.address)
                                                 .font(.headline)
                                                 .lineLimit(1)
+                                            if hasLatestOtp {
+                                                Text("OTP")
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.18))
+                                                    .cornerRadius(4)
+                                            }
                                             Spacer()
                                             Text("SIM \(thread.latest.simSlot + 1)")
                                                 .font(.caption2)
@@ -1174,6 +1204,23 @@ struct IosMessagesView: View {
                 client.syncMessages()
             }
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Menu {
+                        Button {
+                            showOtpOnly = false
+                        } label: {
+                            Label("All Messages", systemImage: showOtpOnly ? "tray" : "checkmark")
+                        }
+                        Button {
+                            showOtpOnly = true
+                        } label: {
+                            Label("Verification Codes", systemImage: showOtpOnly ? "checkmark" : "lock.shield")
+                        }
+                    } label: {
+                        Image(systemName: showOtpOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                    }
+                    .accessibilityLabel("Filter messages")
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         composeTo = ""
@@ -1253,6 +1300,11 @@ struct IosSmsThreadView: View {
     @ObservedObject var client: ActorClient
     let address: String
     @State private var draft = ""
+    @State private var copiedMsgId: String? = nil
+
+    private var isDialable: Bool {
+        address.filter(\.isNumber).count >= 3 && !address.contains(where: { $0.isLetter })
+    }
 
     private var threadMessages: [SmsMessageEntry] {
         let key = ActorClient.phoneMatchKey(address)
@@ -1270,9 +1322,10 @@ struct IosSmsThreadView: View {
                         ForEach(threadMessages) { msg in
                             let isFailed = msg.status == "failed"
                             let isSending = msg.status == "sending"
+                            let otpCode = msg.direction != "out" ? OtpExtractor.extractCode(from: msg.body, sender: msg.address) : nil
                             HStack {
                                 if msg.direction == "out" { Spacer(minLength: 48) }
-                                VStack(alignment: msg.direction == "out" ? .trailing : .leading, spacing: 3) {
+                                VStack(alignment: msg.direction == "out" ? .trailing : .leading, spacing: 4) {
                                     Text(msg.body)
                                         .font(.body)
                                         .foregroundColor(msg.direction == "out" ? .white : .primary)
@@ -1284,6 +1337,31 @@ struct IosSmsThreadView: View {
                                                 : Color(.secondarySystemBackground)
                                         )
                                         .cornerRadius(18)
+
+                                    if let code = otpCode {
+                                        Button {
+                                            client.copyOtp(code)
+                                            copiedMsgId = msg.id
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                                if copiedMsgId == msg.id {
+                                                    copiedMsgId = nil
+                                                }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: copiedMsgId == msg.id ? "checkmark.circle.fill" : "doc.on.doc")
+                                                    .font(.caption2.bold())
+                                                Text(copiedMsgId == msg.id ? "Copied \(code)" : "Copy Code: \(code)")
+                                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                            }
+                                            .foregroundColor(Color(red: 0.08, green: 0.50, blue: 0.24))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color(red: 0.20, green: 0.78, blue: 0.35).opacity(0.14))
+                                            .cornerRadius(12)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
 
                                     HStack(spacing: 6) {
                                         if isFailed {
@@ -1351,6 +1429,19 @@ struct IosSmsThreadView: View {
         }
         .navigationTitle(client.contactName(for: address) ?? address)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if isDialable {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        client.placeCall(address)
+                    } label: {
+                        Image(systemName: "phone.fill")
+                    }
+                    .disabled(!client.canPlaceCalls)
+                    .accessibilityLabel("Call \(client.contactName(for: address) ?? address)")
+                }
+            }
+        }
     }
 }
 
@@ -1402,23 +1493,11 @@ struct IosSettingsView: View {
                     ))
                 }
 
-                Section(header: Text("Messages App & OTP"), footer: Text("iOS restricts the native \"From Messages\" keyboard bar to Apple's system SMS app. Auto-Copy puts incoming JazzCash, Easypaisa, and bank OTPs on your clipboard immediately for one-tap Paste.")) {
+                Section(header: Text("Banking & App OTPs"), footer: Text("iOS restricts the native \"From Messages\" keyboard bar strictly to Apple's system SMS app. With Auto-Copy enabled, incoming JazzCash, Easypaisa, and banking OTPs are copied immediately so you can paste them in one tap—or tap \"Copy Code\" right on the notification.")) {
                     Toggle("Auto-Copy Banking OTPs", isOn: Binding(
                         get: { client.autoCopyOtp },
                         set: { client.toggleAutoCopyOtp($0) }
                     ))
-                    if client.isMessagesAppInstalled {
-                        Button("Open Messages App") {
-                            client.openMessagesApp()
-                        }
-                        Button("Sync Pairing to Messages App") {
-                            client.sharePairingWithMessagesApp()
-                        }
-                    } else {
-                        Text("Install the standalone Messages IPA for the dedicated iPhone Messages experience.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
                 }
 
                 Section(header: Text("Remembered Device & Config"), footer: Text("Both phones automatically save every Wi-Fi and Hotspot address once connected for instant reconnection.")) {
@@ -1451,7 +1530,7 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.8.5")
+                    LabeledContent("Version", value: "1.8.6")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

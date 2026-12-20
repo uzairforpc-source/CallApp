@@ -34,7 +34,7 @@ final class ActorClient: ObservableObject {
     @Published var unreadMessagesCount: Int = 0
     @Published var missedCallsCount: Int = 0
     @Published var requestedTab: Int? = nil
-    @Published var requestedDialNumber: String? = nil
+    @Published var latestOtp: DetectedOtp? = nil
 
     @Published var bluetoothWakeEnabled: Bool = true
     @Published var bluetoothStatusText: String = "Bluetooth Auto-Wake ready."
@@ -322,100 +322,14 @@ final class ActorClient: ObservableObject {
         defaults.set(enabled, forKey: Keys.autoCopyOtp)
     }
 
-    // MARK: - Standalone Messages App Linking (One-Time Pairing & Quick Jump)
-
-    var isMessagesAppInstalled: Bool {
-        guard let url = URL(string: "simplecallmsg://") else { return false }
-        return UIApplication.shared.canOpenURL(url)
+    func copyOtp(_ code: String) {
+        UIPasteboard.general.string = code
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.success)
     }
 
-    func openMessagesApp(address: String? = nil) {
-        var comps = URLComponents()
-        comps.scheme = "simplecallmsg"
-        if let raw = address?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            comps.host = "thread"
-            comps.queryItems = [URLQueryItem(name: "address", value: raw)]
-        } else {
-            comps.host = "open"
-        }
-        if let url = comps.url, UIApplication.shared.canOpenURL(url) {
-            UIApplication.shared.open(url)
-        }
-    }
-
-    func sharePairingWithMessagesApp() {
-        let token = defaults.string(forKey: Keys.boundToken) ?? ""
-        guard isBound, !token.isEmpty else {
-            configStatusMessage = "Pair Phone with your Actual Android phone first."
-            return
-        }
-        var comps = URLComponents()
-        comps.scheme = "simplecallmsg"
-        comps.host = "pair"
-        var items: [URLQueryItem] = [
-            URLQueryItem(name: "token", value: token),
-            URLQueryItem(name: "id", value: peerDeviceId),
-            URLQueryItem(name: "name", value: peerDeviceName)
-        ]
-        if let ip = discoveredHostIp ?? defaults.string(forKey: Keys.boundHostIp), !ip.isEmpty {
-            items.append(URLQueryItem(name: "ip", value: ip))
-        }
-        if !knownHostAddresses.isEmpty {
-            items.append(URLQueryItem(name: "addrs", value: knownHostAddresses.joined(separator: ",")))
-        }
-        comps.queryItems = items
-        if let url = comps.url, UIApplication.shared.canOpenURL(url) {
-            UIApplication.shared.open(url)
-        } else {
-            configStatusMessage = "Install the Messages app first, or copy the saved peer config."
-        }
-    }
-
-    func handleIncomingUrl(_ url: URL) {
-        guard url.scheme == "simplecallphone" else { return }
-        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let queryMap: [String: String] = Dictionary(
-            uniqueKeysWithValues: (comps?.queryItems ?? []).compactMap { item in
-                guard let v = item.value else { return nil }
-                return (item.name, v)
-            }
-        )
-
-        switch url.host {
-        case "share-config":
-            let token = defaults.string(forKey: Keys.boundToken) ?? ""
-            guard isBound, !token.isEmpty else {
-                errorBanner = "Pair this Phone app first before syncing Messages."
-                return
-            }
-            let returnBase = queryMap["return"] ?? "simplecallmsg://pair"
-            guard var replyComps = URLComponents(string: returnBase) else { return }
-            var items: [URLQueryItem] = [
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "id", value: peerDeviceId),
-                URLQueryItem(name: "name", value: peerDeviceName)
-            ]
-            if let ip = discoveredHostIp ?? defaults.string(forKey: Keys.boundHostIp), !ip.isEmpty {
-                items.append(URLQueryItem(name: "ip", value: ip))
-            }
-            if !knownHostAddresses.isEmpty {
-                items.append(URLQueryItem(name: "addrs", value: knownHostAddresses.joined(separator: ",")))
-            }
-            replyComps.queryItems = items
-            if let replyUrl = replyComps.url {
-                UIApplication.shared.open(replyUrl)
-            }
-        case "dial":
-            if let raw = queryMap["number"] {
-                let cleaned = EmergencyGuard.sanitize(raw)
-                if !cleaned.isEmpty {
-                    requestedTab = 2
-                    requestedDialNumber = cleaned
-                }
-            }
-        default:
-            break
-        }
+    func dismissLatestOtp() {
+        latestOtp = nil
     }
 
     func shutdown() {
@@ -1472,8 +1386,24 @@ final class ActorClient: ObservableObject {
                 )
             )
             if isNew {
-                if autoCopyOtp, let code = OtpExtractor.extractCode(from: body, sender: from) {
-                    UIPasteboard.general.string = code
+                var detectedOtp: DetectedOtp? = nil
+                if let code = OtpExtractor.extractCode(from: body, sender: from) {
+                    let brand = OtpExtractor.brandName(for: from, body: body)
+                    if autoCopyOtp {
+                        UIPasteboard.general.string = code
+                        let generator = UINotificationFeedbackGenerator()
+                        generator.notificationOccurred(.success)
+                    }
+                    let otp = DetectedOtp(
+                        id: "otp-\(ts)-\(code)",
+                        code: code,
+                        brand: brand,
+                        sender: from,
+                        timestamp: ts,
+                        copiedAutomatically: autoCopyOtp
+                    )
+                    latestOtp = otp
+                    detectedOtp = otp
                 }
                 unreadMessagesCount += 1
                 syncAppBadge()
@@ -1482,7 +1412,8 @@ final class ActorClient: ObservableObject {
                     senderAddress: from,
                     body: body,
                     simSlot: slot,
-                    badgeCount: unreadMessagesCount + missedCallsCount
+                    badgeCount: unreadMessagesCount + missedCallsCount,
+                    otp: detectedOtp
                 )
             }
 

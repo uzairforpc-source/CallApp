@@ -96,6 +96,15 @@ struct SavedPeerConfig: Codable, Equatable {
     var knownAddresses: [String]
 }
 
+struct DetectedOtp: Identifiable, Equatable {
+    let id: String
+    let code: String
+    let brand: String
+    let sender: String
+    let timestamp: Int64
+    let copiedAutomatically: Bool
+}
+
 struct SignalingEnvelope: Codable {
     var type: String
     var protocolVersion: Int? = ActorConstants.protocolVersion
