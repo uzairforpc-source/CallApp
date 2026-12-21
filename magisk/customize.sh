@@ -1,7 +1,7 @@
 SKIPUNZIP=0
 
 ui_print "************************************************"
-ui_print "  Simple Call System Power Module (v1.9.2)      "
+ui_print "  Simple Call System Power Module (v2.0.3)      "
 ui_print "************************************************"
 ui_print "- Compatible with Magisk, KernelSU, and APatch"
 ui_print "- Installing Simple Call as /system/priv-app"
@@ -18,10 +18,17 @@ fi
 if [ "$(getprop sys.boot_completed)" = "1" ]; then
   PKG="com.trrn.relay"
   dumpsys deviceidle whitelist +"$PKG" >/dev/null 2>&1 || true
+  am set-standby-bucket "$PKG" active >/dev/null 2>&1 || true
+  cmd appops set "$PKG" START_FOREGROUND allow >/dev/null 2>&1 || true
   cmd appops set "$PKG" RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
   cmd appops set "$PKG" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
   cmd appops set "$PKG" WAKE_LOCK allow >/dev/null 2>&1 || true
-  cmd role add-role-holder android.app.role.DIALER "$PKG" >/dev/null 2>&1 || true
+  cmd appops set "$PKG" AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore >/dev/null 2>&1 || true
+  cmd appops set "$PKG" SCHEDULE_EXACT_ALARM allow >/dev/null 2>&1 || true
+  cmd appops set "$PKG" USE_FULL_SCREEN_INTENT allow >/dev/null 2>&1 || true
+  settings put global setting.duraspeed.enabled 0 >/dev/null 2>&1 || true
+  settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true
+  if command -v iw >/dev/null 2>&1; then iw dev wlan0 set power_save off >/dev/null 2>&1 || true; fi
 fi
 
 ui_print "- Done! Reboot once to activate priv-app permissions."

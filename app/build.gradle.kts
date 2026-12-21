@@ -14,8 +14,8 @@ android {
         applicationId = "com.trrn.relay"
         minSdk = 26
         targetSdk = 34
-        versionCode = 25
-        versionName = "1.9.2"
+        versionCode = 29
+        versionName = "2.0.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

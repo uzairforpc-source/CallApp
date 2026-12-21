@@ -82,10 +82,11 @@ struct RecentCallEntry: Codable, Identifiable, Equatable {
 
 struct UssdSessionState: Equatable {
     let code: String
-    let status: String // "running", "response", "error", "cancelled"
+    let status: String // "running", "menu", "response", "error", "cancelled"
     let message: String
     let simSlot: Int
     let requestId: String?
+    var canReply: Bool = false
     var canCancel: Bool = false
 }
 
@@ -117,6 +118,94 @@ enum AppBadgeMode: String, CaseIterable, Identifiable {
         case .combined: return "Messages + Missed Calls"
         case .messagesOnly: return "Messages Only"
         case .off: return "Off"
+        }
+    }
+}
+
+enum RingtonePreset: String, CaseIterable, Identifiable {
+    case classic = "classic"
+    case marimba = "marimba"
+    case chime = "chime"
+    case pulse = "pulse"
+    case systemDefault = "system_default"
+    case custom = "custom"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .classic: return "Classic Dual-Tone"
+        case .marimba: return "Marimba"
+        case .chime: return "Crystal Chime"
+        case .pulse: return "Soft Pulse"
+        case .systemDefault: return "iPhone Default"
+        case .custom: return "Custom Audio File"
+        }
+    }
+
+    var soundFileName: String? {
+        switch self {
+        case .classic: return "trrn_ring.wav"
+        case .marimba: return "trrn_ring_marimba.wav"
+        case .chime: return "trrn_ring_chime.wav"
+        case .pulse: return "trrn_ring_pulse.wav"
+        case .systemDefault, .custom: return nil
+        }
+    }
+}
+
+enum SmsTonePreset: String, CaseIterable, Identifiable {
+    case glass = "glass"
+    case droplet = "droplet"
+    case triTone = "tritone"
+    case systemDefault = "system_default"
+    case silent = "silent"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .glass: return "Glass Chime"
+        case .droplet: return "Droplet"
+        case .triTone: return "Tri-Tone"
+        case .systemDefault: return "iPhone Default"
+        case .silent: return "Silent"
+        }
+    }
+
+    var soundFileName: String? {
+        switch self {
+        case .glass: return "trrn_sms.wav"
+        case .droplet: return "trrn_sms_droplet.wav"
+        case .triTone: return "trrn_sms_tritone.wav"
+        case .systemDefault, .silent: return nil
+        }
+    }
+}
+
+enum IncomingVibratePattern: String, CaseIterable, Identifiable {
+    case classic = "classic"
+    case heartbeat = "heartbeat"
+    case rapid = "rapid"
+    case gentle = "gentle"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .classic: return "Classic"
+        case .heartbeat: return "Heartbeat"
+        case .rapid: return "Rapid"
+        case .gentle: return "Gentle"
+        }
+    }
+
+    var intervalSec: TimeInterval {
+        switch self {
+        case .classic: return 2.0
+        case .heartbeat: return 1.8
+        case .rapid: return 1.2
+        case .gentle: return 2.6
         }
     }
 }
@@ -166,6 +255,8 @@ struct SignalingEnvelope: Codable {
     var callLogs: [RecentCallEntry]? = nil
     var direction: String? = nil // "in" or "out"
     var ussdCode: String? = nil
+    var canReply: Bool? = nil
+    var canCancel: Bool? = nil
     var ssid: String? = nil
     var simReady: Bool? = nil
     var simCarrier: String? = nil
@@ -180,6 +271,8 @@ struct SignalingEnvelope: Codable {
     var knownAddresses: [String]? = nil
     var connectedTerminals: Int? = nil
     var activeNumber: String? = nil
+    var sinceTimestamp: Int64? = nil
+    var isDelta: Bool? = nil
 }
 
 enum EmergencyGuard {

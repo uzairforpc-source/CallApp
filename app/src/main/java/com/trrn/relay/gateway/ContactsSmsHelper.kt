@@ -112,6 +112,68 @@ object ContactsSmsHelper {
     }
 
     @SuppressLint("MissingPermission")
+    fun readSmsSince(context: Context, sinceTimestampMs: Long, limit: Int = 200): List<SmsMessageEntry> {
+        if (sinceTimestampMs <= 0L) {
+            return readSmsHistory(context, limit = limit.coerceAtMost(400))
+        }
+        val messages = mutableListOf<SmsMessageEntry>()
+        runCatching {
+            val projection = arrayOf(
+                Telephony.Sms._ID,
+                Telephony.Sms.ADDRESS,
+                Telephony.Sms.BODY,
+                Telephony.Sms.TYPE,
+                Telephony.Sms.DATE,
+                Telephony.Sms.SUBSCRIPTION_ID
+            )
+            val subSlotMap = runCatching {
+                val sm = context.getSystemService(SubscriptionManager::class.java)
+                sm?.activeSubscriptionInfoList.orEmpty().associate { it.subscriptionId to it.simSlotIndex }
+            }.getOrDefault(emptyMap())
+
+            context.contentResolver.query(
+                Telephony.Sms.CONTENT_URI,
+                projection,
+                "${Telephony.Sms.DATE} > ?",
+                arrayOf(sinceTimestampMs.toString()),
+                "${Telephony.Sms.DATE} DESC"
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(Telephony.Sms._ID)
+                val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
+                val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
+                val typeIdx = cursor.getColumnIndex(Telephony.Sms.TYPE)
+                val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
+                val subIdx = cursor.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
+
+                while (cursor.moveToNext() && messages.size < limit) {
+                    val type = if (typeIdx >= 0) cursor.getInt(typeIdx) else Telephony.Sms.MESSAGE_TYPE_INBOX
+                    if (type != Telephony.Sms.MESSAGE_TYPE_INBOX && type != Telephony.Sms.MESSAGE_TYPE_SENT) {
+                        continue
+                    }
+                    val address = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else ""
+                    val body = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
+                    if (address.isBlank() || body.isBlank()) continue
+                    val id = if (idIdx >= 0) "sms-${cursor.getString(idIdx)}" else UUID.randomUUID().toString()
+                    val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else System.currentTimeMillis()
+                    val subId = if (subIdx >= 0) cursor.getInt(subIdx) else -1
+                    val slot = subSlotMap[subId] ?: 0
+                    messages.add(
+                        SmsMessageEntry(
+                            id = id,
+                            address = address,
+                            body = body,
+                            direction = if (type == Telephony.Sms.MESSAGE_TYPE_SENT) "out" else "in",
+                            timestamp = date,
+                            simSlot = slot
+                        )
+                    )
+                }
+            }
+        }
+        return messages.sortedBy { it.timestamp }
+    }
+
+    @SuppressLint("MissingPermission")
     fun sendSms(context: Context, to: String, body: String, simSlot: Int): Pair<Boolean, String?> {
         return runCatching {
             val sm = context.getSystemService(SubscriptionManager::class.java)
@@ -172,6 +234,73 @@ object ContactsSmsHelper {
                 projection,
                 null,
                 null,
+                "${CallLog.Calls.DATE} DESC"
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(CallLog.Calls._ID)
+                val numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER)
+                val typeIdx = cursor.getColumnIndex(CallLog.Calls.TYPE)
+                val durIdx = cursor.getColumnIndex(CallLog.Calls.DURATION)
+                val dateIdx = cursor.getColumnIndex(CallLog.Calls.DATE)
+                val acctIdx = cursor.getColumnIndex(CallLog.Calls.PHONE_ACCOUNT_ID)
+
+                while (cursor.moveToNext() && entries.size < limit) {
+                    val number = if (numIdx >= 0) cursor.getString(numIdx).orEmpty() else ""
+                    if (number.isBlank()) continue
+                    val rawType = if (typeIdx >= 0) cursor.getInt(typeIdx) else CallLog.Calls.OUTGOING_TYPE
+                    val callType = when (rawType) {
+                        CallLog.Calls.INCOMING_TYPE -> "incoming"
+                        CallLog.Calls.MISSED_TYPE -> "missed"
+                        CallLog.Calls.REJECTED_TYPE, CallLog.Calls.BLOCKED_TYPE -> "rejected"
+                        else -> "outgoing"
+                    }
+                    val duration = if (durIdx >= 0) cursor.getInt(durIdx) else 0
+                    val dateMs = if (dateIdx >= 0) cursor.getLong(dateIdx) else System.currentTimeMillis()
+                    val acct = if (acctIdx >= 0) cursor.getString(acctIdx).orEmpty() else ""
+                    val simSlot = slotByAccountId.entries.firstOrNull { it.key.isNotEmpty() && acct.contains(it.key) }?.value ?: 0
+                    val id = if (idIdx >= 0) "log-${cursor.getString(idIdx)}" else "log-$dateMs-$number"
+                    entries.add(
+                        CallLogEntry(
+                            id = id,
+                            number = number,
+                            simSlot = simSlot,
+                            callType = callType,
+                            durationSec = duration,
+                            timestampMs = dateMs,
+                            timestamp = formatter.format(Date(dateMs))
+                        )
+                    )
+                }
+            }
+        }
+        return entries
+    }
+
+    @SuppressLint("MissingPermission")
+    fun readCallLogSince(context: Context, sinceTimestampMs: Long, limit: Int = 100): List<CallLogEntry> {
+        if (sinceTimestampMs <= 0L) {
+            return readCallLog(context, limit = limit.coerceAtMost(300))
+        }
+        val entries = mutableListOf<CallLogEntry>()
+        runCatching {
+            val projection = arrayOf(
+                CallLog.Calls._ID,
+                CallLog.Calls.NUMBER,
+                CallLog.Calls.TYPE,
+                CallLog.Calls.DURATION,
+                CallLog.Calls.DATE,
+                CallLog.Calls.PHONE_ACCOUNT_ID
+            )
+            val formatter = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+            val slotByAccountId = runCatching {
+                val sm = context.getSystemService(SubscriptionManager::class.java)
+                sm?.activeSubscriptionInfoList.orEmpty().associate { it.iccId.orEmpty() to it.simSlotIndex }
+            }.getOrDefault(emptyMap())
+
+            context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                projection,
+                "${CallLog.Calls.DATE} > ?",
+                arrayOf(sinceTimestampMs.toString()),
                 "${CallLog.Calls.DATE} DESC"
             )?.use { cursor ->
                 val idIdx = cursor.getColumnIndex(CallLog.Calls._ID)

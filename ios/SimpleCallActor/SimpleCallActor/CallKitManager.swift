@@ -39,6 +39,13 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         currentCallUUID != nil
     }
 
+    /// Updates CallKit's ringtone live using a sound filename located in Library/Sounds (or nil for iPhone default).
+    func updateRingtoneSound(_ soundFileName: String?) {
+        let config = provider.configuration
+        config.ringtoneSound = soundFileName
+        provider.configuration = config
+    }
+
     func reportIncomingCall(
         uuid: UUID = UUID(),
         handle: String,

@@ -191,6 +191,8 @@ data class SignalingEnvelope(
     val callLogs: List<CallLogEntry>? = null,
     val direction: String? = null, // "in" or "out"
     val ussdCode: String? = null,
+    val canReply: Boolean? = null,
+    val canCancel: Boolean? = null,
     val ssid: String? = null,
     val simReady: Boolean? = null,
     val simCarrier: String? = null,
@@ -204,7 +206,9 @@ data class SignalingEnvelope(
     val localIp: String? = null,
     val knownAddresses: List<String>? = null,
     val connectedTerminals: Int? = null,
-    val activeNumber: String? = null
+    val activeNumber: String? = null,
+    val sinceTimestamp: Long? = null,
+    val isDelta: Boolean? = null
 )
 
 object TrrnJson {
@@ -253,35 +257,52 @@ object BackoffCalculator {
 
 class UdpAudioCipher(authToken: String) {
     private val secretKey: SecretKeySpec
-    private val secureRandom = SecureRandom()
+    private val sessionNoncePrefix = ByteArray(4)
+    private val nonceCounter = java.util.concurrent.atomic.AtomicLong(1L)
+    private val cipherThreadLocal = object : ThreadLocal<Cipher>() {
+        override fun initialValue(): Cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    }
 
     init {
         val digest = MessageDigest.getInstance("SHA-256").digest(authToken.toByteArray(Charsets.UTF_8))
         secretKey = SecretKeySpec(digest, "AES")
+        SecureRandom().nextBytes(sessionNoncePrefix)
     }
 
     fun encryptFrame(pcmPayload: ByteArray, sequence: Int, timestampMs: Int): ByteArray {
+        val counter = nonceCounter.getAndIncrement()
         val nonce = ByteArray(TrrnConstants.GCM_NONCE_SIZE)
-        secureRandom.nextBytes(nonce)
+        nonce[0] = sessionNoncePrefix[0]
+        nonce[1] = sessionNoncePrefix[1]
+        nonce[2] = sessionNoncePrefix[2]
+        nonce[3] = sessionNoncePrefix[3]
+        nonce[4] = (counter ushr 56).toByte()
+        nonce[5] = (counter ushr 48).toByte()
+        nonce[6] = (counter ushr 40).toByte()
+        nonce[7] = (counter ushr 32).toByte()
+        nonce[8] = (counter ushr 24).toByte()
+        nonce[9] = (counter ushr 16).toByte()
+        nonce[10] = (counter ushr 8).toByte()
+        nonce[11] = counter.toByte()
 
-        val header = ByteBuffer.allocate(TrrnConstants.UDP_HEADER_SIZE)
-            .putShort(TrrnConstants.UDP_MAGIC)
-            .put(TrrnConstants.PROTOCOL_VERSION.toByte())
-            .put(0x01.toByte())
-            .putInt(sequence)
-            .putInt(timestampMs)
-            .array()
+        val header = ByteArray(TrrnConstants.UDP_HEADER_SIZE)
+        val hdrBuf = ByteBuffer.wrap(header)
+        hdrBuf.putShort(TrrnConstants.UDP_MAGIC)
+        hdrBuf.put(TrrnConstants.PROTOCOL_VERSION.toByte())
+        hdrBuf.put(0x01.toByte())
+        hdrBuf.putInt(sequence)
+        hdrBuf.putInt(timestampMs)
 
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val cipher = cipherThreadLocal.get() ?: Cipher.getInstance("AES/GCM/NoPadding").also { cipherThreadLocal.set(it) }
         cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(TrrnConstants.GCM_TAG_BITS, nonce))
         cipher.updateAAD(header)
-        val ciphertext = cipher.doFinal(pcmPayload)
+        val ciphertextLen = cipher.getOutputSize(pcmPayload.size)
 
-        return ByteBuffer.allocate(header.size + nonce.size + ciphertext.size)
-            .put(header)
-            .put(nonce)
-            .put(ciphertext)
-            .array()
+        val packet = ByteArray(header.size + nonce.size + ciphertextLen)
+        System.arraycopy(header, 0, packet, 0, header.size)
+        System.arraycopy(nonce, 0, packet, header.size, nonce.size)
+        val written = cipher.doFinal(pcmPayload, 0, pcmPayload.size, packet, header.size + nonce.size)
+        return if (written == ciphertextLen) packet else packet.copyOf(header.size + nonce.size + written)
     }
 
     fun decryptFrame(packet: ByteArray, length: Int): Pair<Int, ByteArray>? {
@@ -297,22 +318,23 @@ class UdpAudioCipher(authToken: String) {
             return null
         }
 
-        val header = packet.copyOfRange(0, TrrnConstants.UDP_HEADER_SIZE)
         if ((flags and 0x01) == 0) {
             val raw = packet.copyOfRange(TrrnConstants.UDP_HEADER_SIZE, length)
             return sequence to raw
         }
 
+        val nonceStart = TrrnConstants.UDP_HEADER_SIZE
+        val encStart = nonceStart + TrrnConstants.GCM_NONCE_SIZE
+        val encLen = length - encStart
         val nonce = ByteArray(TrrnConstants.GCM_NONCE_SIZE)
-        buf.get(nonce)
-        val encrypted = ByteArray(length - TrrnConstants.UDP_HEADER_SIZE - TrrnConstants.GCM_NONCE_SIZE)
-        buf.get(encrypted)
+        System.arraycopy(packet, nonceStart, nonce, 0, TrrnConstants.GCM_NONCE_SIZE)
 
         return runCatching {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val cipher = cipherThreadLocal.get() ?: Cipher.getInstance("AES/GCM/NoPadding").also { cipherThreadLocal.set(it) }
             cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(TrrnConstants.GCM_TAG_BITS, nonce))
-            cipher.updateAAD(header)
-            sequence to cipher.doFinal(encrypted)
+            cipher.updateAAD(packet, 0, TrrnConstants.UDP_HEADER_SIZE)
+            val plain = cipher.doFinal(packet, encStart, encLen)
+            sequence to plain
         }.getOrNull()
     }
 }

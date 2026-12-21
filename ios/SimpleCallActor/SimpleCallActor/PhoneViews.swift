@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct ActorRootView: View {
     @ObservedObject var client: ActorClient
@@ -10,9 +11,9 @@ struct ActorRootView: View {
     var body: some View {
         ZStack {
             Group {
-                if client.isIncomingRinging && client.connectionState == .connected && client.isSocketAlive {
+                if client.isIncomingRinging {
                     IosIncomingCallScreen(client: client)
-                } else if client.isInCall && client.connectionState == .connected && client.isSocketAlive {
+                } else if client.isInCall {
                     IosInCallScreen(client: client)
                 } else if !client.isBound {
                     IosPairingScreen(client: client)
@@ -122,9 +123,15 @@ struct ActorRootView: View {
             }
 
             if let ussd = client.ussdSession {
-                IosUssdOverlay(session: ussd) {
-                    client.dismissUssdDialog()
-                }
+                IosUssdOverlay(
+                    session: ussd,
+                    onReply: { reply in
+                        client.sendUssdReply(reply)
+                    },
+                    onDismiss: {
+                        client.dismissUssdDialog()
+                    }
+                )
             }
         }
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: client.activeReplyBubble?.id)
@@ -280,19 +287,30 @@ struct IosReplyBubbleOverlay: View {
 
 struct IosUssdOverlay: View {
     let session: UssdSessionState
+    let onReply: (String) -> Void
     let onDismiss: () -> Void
+    @State private var replyText: String = ""
+    @FocusState private var replyFocused: Bool
+
+    private var isInteractiveMenu: Bool {
+        session.status == "menu" || session.canReply
+    }
 
     var body: some View {
         ZStack {
             Color.black.opacity(0.55)
                 .ignoresSafeArea()
 
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
                 if session.status == "running" {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(1.2)
                     Text("Running USSD Code")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                } else if isInteractiveMenu {
+                    Text("USSD Menu")
                         .font(.headline)
                         .foregroundColor(.white)
                 } else {
@@ -309,26 +327,59 @@ struct IosUssdOverlay: View {
                     Text(session.message)
                         .font(.body)
                         .foregroundColor(.white)
-                        .multilineTextAlignment(.center)
+                        .multilineTextAlignment(isInteractiveMenu ? .leading : .center)
+                        .frame(maxWidth: .infinity, alignment: isInteractiveMenu ? .leading : .center)
                         .padding(.horizontal, 4)
                 }
-                .frame(maxHeight: 200)
+                .frame(maxHeight: 240)
 
-                if session.status == "running" && !session.canCancel {
-                    Text("No cancel option from carrier — hiding only ignores late results.")
-                        .font(.caption)
-                        .foregroundColor(Color(red: 1.0, green: 0.80, blue: 0.35))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.08))
-                        .cornerRadius(8)
+                if isInteractiveMenu {
+                    HStack(spacing: 8) {
+                        TextField("Enter reply (e.g. 1)", text: $replyText)
+                            .textFieldStyle(.plain)
+                            .keyboardType(.default)
+                            .submitLabel(.send)
+                            .focused($replyFocused)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .foregroundColor(.white)
+                            .background(Color.white.opacity(0.12))
+                            .cornerRadius(10)
+                            .onSubmit {
+                                let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !trimmed.isEmpty else { return }
+                                replyText = ""
+                                onReply(trimmed)
+                            }
+
+                        Button {
+                            let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { return }
+                            replyText = ""
+                            onReply(trimmed)
+                        } label: {
+                            Text("Send")
+                                .font(.headline)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(Color(red: 0.20, green: 0.78, blue: 0.35))
+                                .cornerRadius(10)
+                        }
+                        .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .onAppear {
+                        replyText = ""
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            replyFocused = true
+                        }
+                    }
                 }
 
                 Button {
                     onDismiss()
                 } label: {
-                    Text(session.status == "running" ? "Hide & Ignore Result" : "Dismiss")
+                    Text(isInteractiveMenu ? "Cancel Session" : (session.status == "running" ? "Cancel" : "Dismiss"))
                         .font(.headline)
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)
@@ -338,7 +389,7 @@ struct IosUssdOverlay: View {
                 }
             }
             .padding(22)
-            .frame(maxWidth: 320)
+            .frame(maxWidth: 330)
             .background(Color(red: 0.15, green: 0.15, blue: 0.16))
             .cornerRadius(20)
             .shadow(color: .black.opacity(0.45), radius: 24, y: 10)
@@ -1647,6 +1698,7 @@ struct IosSmsThreadView: View {
 
 struct IosSettingsView: View {
     @ObservedObject var client: ActorClient
+    @State private var showRingtoneImporter: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -1697,6 +1749,88 @@ struct IosSettingsView: View {
                         get: { client.aecEnabled },
                         set: { client.toggleAec($0) }
                     ))
+                    Toggle("Call Vibrations (Haptics)", isOn: Binding(
+                        get: { client.callHapticsEnabled },
+                        set: { client.toggleCallHaptics($0) }
+                    ))
+                }
+
+                Section(header: Text("Ringtones & Vibrations"), footer: Text("Custom audio files (WAV, M4A, MP3, CAF) are automatically converted and trimmed to 28 seconds so they play cleanly on the iPhone Lock Screen, CallKit, and alerts.")) {
+                    Picker("Call Ringtone", selection: Binding(
+                        get: { client.ringtonePreset },
+                        set: { client.setRingtonePreset($0) }
+                    )) {
+                        ForEach(RingtonePreset.allCases) { preset in
+                            if preset != .custom || client.customRingtoneFileName != nil {
+                                Text(preset == .custom ? (client.customRingtoneDisplayName ?? preset.label) : preset.label)
+                                    .tag(preset)
+                            }
+                        }
+                    }
+                    HStack {
+                        Button {
+                            client.togglePreviewRingtone()
+                        } label: {
+                            Label(
+                                client.isPreviewingRingtone ? "Stop Preview" : "Preview Ringtone",
+                                systemImage: client.isPreviewingRingtone ? "stop.circle.fill" : "play.circle.fill"
+                            )
+                        }
+                        Spacer()
+                        Button {
+                            showRingtoneImporter = true
+                        } label: {
+                            Label("Import Audio...", systemImage: "square.and.arrow.down")
+                        }
+                    }
+                    if let customName = client.customRingtoneDisplayName {
+                        HStack {
+                            Text("Custom: \(customName)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Button("Remove", role: .destructive) {
+                                client.removeCustomRingtone()
+                            }
+                            .font(.caption)
+                        }
+                    }
+                    Toggle("Vibrate for Incoming Call", isOn: Binding(
+                        get: { client.vibrateForIncomingCall },
+                        set: { client.toggleVibrateForIncomingCall($0) }
+                    ))
+                    if client.vibrateForIncomingCall {
+                        Picker("Vibration Pattern", selection: Binding(
+                            get: { client.incomingVibratePattern },
+                            set: { client.setIncomingVibratePattern($0) }
+                        )) {
+                            ForEach(IncomingVibratePattern.allCases) { pattern in
+                                Text(pattern.label).tag(pattern)
+                            }
+                        }
+                        Button {
+                            client.previewIncomingVibrate()
+                        } label: {
+                            Label("Test Vibration", systemImage: "waveform.path")
+                        }
+                    }
+                    Picker("Message Tone", selection: Binding(
+                        get: { client.smsTonePreset },
+                        set: { client.setSmsTonePreset($0) }
+                    )) {
+                        ForEach(SmsTonePreset.allCases) { tone in
+                            Text(tone.label).tag(tone)
+                        }
+                    }
+                    Toggle("Vibrate for Messages", isOn: Binding(
+                        get: { client.vibrateForIncomingSms },
+                        set: { client.toggleVibrateForIncomingSms($0) }
+                    ))
+                    if let soundMsg = client.soundStatusMessage {
+                        Text(soundMsg)
+                            .font(.caption)
+                            .foregroundColor(.green)
+                    }
                 }
 
                 Section(header: Text("Banking & App OTPs"), footer: Text("iOS restricts the native \"From Messages\" keyboard bar strictly to Apple's system SMS app. With Auto-Copy enabled, incoming JazzCash, Easypaisa, and banking OTPs are copied immediately so you can paste them in one tap—or tap \"Copy Code\" right on the notification.")) {
@@ -1755,11 +1889,25 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.9.2")
+                    LabeledContent("Version", value: "2.0.3")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }
             .navigationTitle("Settings")
+            .fileImporter(
+                isPresented: $showRingtoneImporter,
+                allowedContentTypes: [.audio],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let first = urls.first {
+                        client.importCustomRingtone(from: first)
+                    }
+                case .failure(let error):
+                    client.soundStatusMessage = "Could not open file: \(error.localizedDescription)"
+                }
+            }
         }
     }
 }

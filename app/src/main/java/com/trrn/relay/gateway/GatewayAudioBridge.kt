@@ -54,7 +54,7 @@ class GatewayAudioBridge(
     @Volatile private var audioTrack: AudioTrack? = null
     @Volatile private var incallMusicEnabledSet: Boolean = false
     @Volatile private var uplinkUsesVoiceStream: Boolean = false
-    private val uplinkQueue = ArrayBlockingQueue<ByteArray>(10) // Max ~200ms jitter cap
+    private val uplinkQueue = ArrayBlockingQueue<ByteArray>(8) // Tight 160ms Wi-Fi cap
     private val txFrameCount = AtomicLong(0)
     private val rxFrameCount = AtomicLong(0)
     private val nonZeroTxFrames = AtomicLong(0)
@@ -284,57 +284,94 @@ class GatewayAudioBridge(
             }
         }
 
-        // Dedicated jitter-smoothed uplink writer (pre-buffers 2 frames = 40ms before writing full frames)
+        // Dedicated low-latency uplink writer (tight 2-frame Wi-Fi cushion, continuous TYPE_TELEPHONY leak guard)
         val activeTrack = audioTrack
+        val expectedSink = report.telephonyOutputDevice
         if (activeTrack != null) {
             playbackJob = scope.launch(Dispatchers.IO) {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
                 var primed = false
+                var emptyPolls = 0
                 while (isActive && running.get()) {
-                    if (!primed && uplinkQueue.size < 2) {
-                        kotlinx.coroutines.delay(15L)
+                    if (!primed) {
+                        val first = uplinkQueue.poll(25L, TimeUnit.MILLISECONDS)
+                        if (first == null) continue
+                        if (uplinkQueue.isEmpty()) {
+                            // Brief 12ms wait for a second frame so playback starts glitch-free
+                            kotlinx.coroutines.delay(12L)
+                        }
+                        primed = true
+                        emptyPolls = 0
+                        if (!writeUplinkChunk(activeTrack, first, expectedSink)) break
                         continue
                     }
-                    primed = true
-                    val next = uplinkQueue.poll(60L, TimeUnit.MILLISECONDS)
+                    val next = uplinkQueue.poll(25L, TimeUnit.MILLISECONDS)
                     if (next != null) {
-                        val written = runCatching {
-                            activeTrack.write(next, 0, next.size, AudioTrack.WRITE_BLOCKING)
-                        }.getOrElse { err ->
-                            if (writeErrorLogged.compareAndSet(false, true)) {
-                                onDiagnostic("ERROR: Uplink AudioTrack.write threw: ${err.message}")
-                            }
-                            -1
-                        }
-                        if (written < 0) {
-                            writeErrorCount.incrementAndGet()
-                            if (writeErrorLogged.compareAndSet(false, true)) {
-                                onDiagnostic("ERROR: Uplink AudioTrack.write returned $written (state=${activeTrack.playState}).")
-                            }
-                        } else if (written > 0) {
-                            val total = writtenUplinkFrames.incrementAndGet()
-                            // Verify actual routed device right after first writes (prevent speaker leak!)
-                            if (total == 5L && routeVerified.compareAndSet(false, true)) {
-                                val actualType = runCatching { activeTrack.routedDevice?.type }.getOrNull()
-                                if (actualType != null && actualType != AudioDeviceInfo.TYPE_TELEPHONY) {
-                                    onDiagnostic("WARN: Uplink AudioTrack routed to device type=$actualType instead of TYPE_TELEPHONY — stopping track to prevent speaker leak.")
-                                    releaseUplinkTrack()
-                                    break
-                                } else {
-                                    onDiagnostic("Uplink verified: routedDevice=${actualType ?: "pending/TYPE_TELEPHONY"}, nonZeroRx=${nonZeroRxFrames.get()}/${rxFrameCount.get()}.")
-                                }
-                            } else if (total == 100L) {
-                                onDiagnostic("Uplink health: rx=${rxFrameCount.get()}, nonZeroRx=${nonZeroRxFrames.get()}, written=$total, errs=${writeErrorCount.get()}.")
-                            }
-                        }
+                        emptyPolls = 0
+                        if (!writeUplinkChunk(activeTrack, next, expectedSink)) break
                     } else {
-                        primed = false
+                        emptyPolls++
+                        // Only re-prime if genuinely dry for >125ms
+                        if (emptyPolls >= 5) {
+                            primed = false
+                            emptyPolls = 0
+                        }
                     }
                 }
             }
         }
 
         return report
+    }
+
+    private fun writeUplinkChunk(
+        activeTrack: AudioTrack,
+        next: ByteArray,
+        expectedSink: AudioDeviceInfo?
+    ): Boolean {
+        if (!running.get() || audioTrack !== activeTrack) return false
+        val written = runCatching {
+            activeTrack.write(next, 0, next.size, AudioTrack.WRITE_BLOCKING)
+        }.getOrElse { err ->
+            if (writeErrorLogged.compareAndSet(false, true)) {
+                onDiagnostic("ERROR: Uplink AudioTrack.write threw: ${err.message}")
+            }
+            -1
+        }
+        if (written < 0) {
+            writeErrorCount.incrementAndGet()
+            if (writeErrorLogged.compareAndSet(false, true)) {
+                onDiagnostic("ERROR: Uplink AudioTrack.write returned $written (state=${activeTrack.playState}).")
+            }
+            return true
+        }
+        if (written > 0) {
+            val total = writtenUplinkFrames.incrementAndGet()
+            val shouldCheckRoute = total == 3L || total == 10L || total == 25L || total == 60L || (total > 60L && total % 50L == 0L)
+            if (shouldCheckRoute) {
+                val actualType = runCatching { activeTrack.routedDevice?.type }.getOrNull()
+                if (actualType != null && actualType != AudioDeviceInfo.TYPE_TELEPHONY) {
+                    expectedSink?.let { runCatching { activeTrack.setPreferredDevice(it) } }
+                    val afterRetry = runCatching { activeTrack.routedDevice?.type }.getOrNull()
+                    if (afterRetry != null && afterRetry != AudioDeviceInfo.TYPE_TELEPHONY) {
+                        onDiagnostic("WARN: Uplink AudioTrack leaked to device type=$afterRetry — halting track to block Android speaker leak.")
+                        releaseUplinkTrack()
+                        return false
+                    }
+                } else if (total == 10L && routeVerified.compareAndSet(false, true)) {
+                    onDiagnostic("Uplink verified: routedDevice=${actualType ?: "TYPE_TELEPHONY"}, nonZeroRx=${nonZeroRxFrames.get()}/${rxFrameCount.get()}.")
+                }
+            } else if (total == 100L) {
+                onDiagnostic("Uplink health: rx=${rxFrameCount.get()}, nonZeroRx=${nonZeroRxFrames.get()}, written=$total, errs=${writeErrorCount.get()}.")
+            }
+        }
+        return true
+    }
+
+    fun refreshUplinkVolume() {
+        if (running.get() && audioTrack != null) {
+            boostTelephonyTxDeviceVolume()
+        }
     }
 
     fun isCapturing(): Boolean = running.get() && captureJob?.isActive == true

@@ -111,7 +111,7 @@ object RootShell {
                         exitCode = line.substringAfter("$marker:").trim().toIntOrNull() ?: 0
                         break
                     }
-                    if (sb.length < 32_768) {
+                    if (sb.length < 1_048_576) {
                         if (sb.isNotEmpty()) sb.append('\n')
                         sb.append(line)
                     }

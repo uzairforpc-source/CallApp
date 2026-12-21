@@ -1,6 +1,7 @@
 package com.trrn.relay.gateway
 
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -28,6 +29,8 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
 import android.provider.CallLog
 import android.provider.Telephony
 import android.telecom.TelecomManager
@@ -67,7 +70,9 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 data class GatewayDashboardState(
@@ -117,7 +122,7 @@ class GatewayForegroundService : Service() {
     private lateinit var virtualAudioRouter: VirtualAudioRouter
 
     private var wsServer: TrrnWebSocketServer? = null
-    private var udpSocket: DatagramSocket? = null
+    @Volatile private var udpSocket: DatagramSocket? = null
     private var udpCipher: UdpAudioCipher? = null
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
@@ -128,7 +133,7 @@ class GatewayForegroundService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var smartNetworkManager: SmartNetworkManager? = null
-    private var disconnectCleanupJob: Job? = null
+    @Volatile private var androidLocalCallOnly: Boolean = false
     private var dialerRestoreJob: Job? = null
     private val dialerStateEpoch = AtomicInteger(0)
     @Volatile private var lastDialerReconcileAttemptMs: Long = 0L
@@ -152,11 +157,26 @@ class GatewayForegroundService : Service() {
     private val clientLastSeenMs = ConcurrentHashMap<WebSocket, Long>()
     private val clientSyncJobs = ConcurrentHashMap<WebSocket, Job>()
     private var clientWatchdogJob: Job? = null
-    private var lastTerminalUdpAddress: InetSocketAddress? = null
+    @Volatile private var lastTerminalUdpAddress: InetSocketAddress? = null
     private val udpSequence = AtomicInteger(0)
+    private val udpTxQueue = ArrayBlockingQueue<ByteArray>(8)
+    @Volatile private var udpTxRunning = false
+    private var udpTxThread: Thread? = null
+
+    @Volatile private var lastPushedSmsTimestampMs: Long = 0L
+    @Volatile private var lastPushedCallLogTimestampMs: Long = 0L
+    @Volatile private var pendingPostCallDeltaSync: Boolean = false
+
+    private fun isCallBusy(): Boolean {
+        val s = TelecomStateRegistry.callState.value
+        return s == CallState.DIALING || s == CallState.RINGING || s == CallState.ACTIVE
+    }
 
     private fun hasCallClientConnected(): Boolean =
         authenticatedClients.keys.any { clientRoles[it] != "messages" }
+
+    private fun isCallStateLive(state: CallState): Boolean =
+        state == CallState.DIALING || state == CallState.RINGING || state == CallState.ACTIVE
 
     private val _state = MutableStateFlow(GatewayDashboardState())
     val state: StateFlow<GatewayDashboardState> = _state.asStateFlow()
@@ -172,8 +192,42 @@ class GatewayForegroundService : Service() {
         prefs = AppPreferences(this)
         audioBridge = GatewayAudioBridge(this) { msg -> appendLog(msg) }
         virtualAudioRouter = VirtualAudioRouter(this) { msg -> appendLog(msg) }
+        InteractiveUssdBridge.onLog = { msg -> appendLog(msg) }
+        InteractiveUssdBridge.onEvent = { evt ->
+            if (cancelledUssdRequestIds.contains(evt.requestId)) {
+                InteractiveUssdBridge.cancelSession()
+            } else {
+                if (evt.state == "menu") {
+                    resetUssdTimeout(evt.requestId, evt.code, evt.simSlot, 60_000L)
+                    _state.value = _state.value.copy(
+                        activeUssdCode = evt.code,
+                        activeUssdMessage = evt.message
+                    )
+                } else {
+                    ussdTimeoutJob?.cancel()
+                    ussdTimeoutJob = null
+                    if (activeUssdRequestId == evt.requestId) {
+                        activeUssdRequestId = null
+                    }
+                    _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
+                }
+                appendLog("USSD ${evt.code} [${evt.state}]")
+                broadcastSignaling(
+                    SignalingEnvelope(
+                        type = "USSD_STATE",
+                        state = evt.state,
+                        ussdCode = evt.code,
+                        simSlot = evt.simSlot,
+                        requestId = evt.requestId,
+                        message = evt.message,
+                        canReply = evt.canReply,
+                        canCancel = evt.canCancel
+                    )
+                )
+            }
+        }
         TelecomStateRegistry.onEarlyCallAudioGuard = {
-            if (hasCallClientConnected()) {
+            if (hasCallClientConnected() && !androidLocalCallOnly) {
                 val isIncoming = TelecomStateRegistry.callDirection.value == "in"
                 engageSilentRelayAudioMode(silenceIncomingRing = isIncoming)
                 if (!isIncoming || TelecomStateRegistry.callState.value == CallState.ACTIVE) {
@@ -182,7 +236,7 @@ class GatewayForegroundService : Service() {
             }
         }
         TelecomStateRegistry.onAudioRouteLeakDetected = { route ->
-            if (hasCallClientConnected() && prefs.isMuteActualHardwareDuringCall()) {
+            if (hasCallClientConnected() && !androidLocalCallOnly && prefs.isMuteActualHardwareDuringCall()) {
                 virtualAudioRouter.enforceRouteGuard(
                     serviceScope,
                     muteHardware = true,
@@ -208,19 +262,37 @@ class GatewayForegroundService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        runCatching {
+            val restartIntent = Intent(applicationContext, GatewayForegroundService::class.java)
+            val flags = PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(applicationContext, 47802, restartIntent, flags)
+            } else {
+                PendingIntent.getService(applicationContext, 47802, restartIntent, flags)
+            }
+            val am = getSystemService(AlarmManager::class.java)
+            am?.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1000L, pi)
+        }
+    }
+
     private fun startForegroundSafe(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
                 this,
                 android.Manifest.permission.RECORD_AUDIO
             ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-            val primaryType = if (hasMic) {
+            val baseType = if (hasMic) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
             }
+            val withConnectedDevice = baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             val started = runCatching {
-                startForeground(NOTIFICATION_ID, notification, primaryType)
+                startForeground(NOTIFICATION_ID, notification, withConnectedDevice)
+            }.isSuccess || runCatching {
+                startForeground(NOTIFICATION_ID, notification, baseType)
             }.isSuccess
             if (!started) {
                 runCatching {
@@ -231,9 +303,17 @@ class GatewayForegroundService : Service() {
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
             }.onFailure {
-                runCatching { startForeground(NOTIFICATION_ID, notification) }
+                runCatching {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                }.onFailure {
+                    runCatching { startForeground(NOTIFICATION_ID, notification) }
+                }
             }
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -338,13 +418,14 @@ class GatewayForegroundService : Service() {
         ussdTimeoutJob?.cancel()
         ussdTimeoutJob = null
         activeUssdRequestId = null
+        InteractiveUssdBridge.cancelSession()
         _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-        appendLog("USSD hidden on Actual phone (late carrier result will be ignored).")
+        appendLog("USSD closed on Actual phone.")
     }
 
     fun resetPairingAndPasscode() {
         smartNetworkManager?.stop()
-        disconnectCleanupJob?.cancel()
+        androidLocalCallOnly = false
         dialerRestoreJob?.cancel()
         authenticatedClients.keys.forEach { runCatching { it.close() } }
         authenticatedClients.clear()
@@ -471,27 +552,38 @@ class GatewayForegroundService : Service() {
         smsObserver = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean) {
                 if (authenticatedClients.isEmpty()) return
-                val live = TelecomStateRegistry.callState.value
-                if (live == CallState.DIALING || live == CallState.RINGING || live == CallState.ACTIVE) return
+                if (isCallBusy()) {
+                    pendingPostCallDeltaSync = true
+                    return
+                }
                 smsSyncJob?.cancel()
                 smsSyncJob = serviceScope.launch {
-                    delay(2000)
+                    delay(1500)
                     if (authenticatedClients.isEmpty()) return@launch
-                    val stillLive = TelecomStateRegistry.callState.value
-                    if (stillLive == CallState.DIALING || stillLive == CallState.RINGING || stillLive == CallState.ACTIVE) return@launch
-                    val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService).takeLast(120)
-                    broadcastSignaling(SignalingEnvelope(type = "SMS_HISTORY", messages = history))
+                    if (isCallBusy()) {
+                        pendingPostCallDeltaSync = true
+                        return@launch
+                    }
+                    pushDeltaSms()
                 }
             }
         }
         callLogObserver = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean) {
                 if (!hasCallClientConnected()) return
+                if (isCallBusy()) {
+                    pendingPostCallDeltaSync = true
+                    return
+                }
                 callLogSyncJob?.cancel()
                 callLogSyncJob = serviceScope.launch {
-                    delay(700)
-                    val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
-                    broadcastToCallClients(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs))
+                    delay(900)
+                    if (!hasCallClientConnected()) return@launch
+                    if (isCallBusy()) {
+                        pendingPostCallDeltaSync = true
+                        return@launch
+                    }
+                    pushDeltaCallLogs()
                 }
             }
         }
@@ -583,32 +675,86 @@ class GatewayForegroundService : Service() {
     @SuppressLint("WakelockTimeout")
     private fun acquireLocks() {
         val pm = getSystemService(PowerManager::class.java)
-        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SimpleCall::ActualHost")?.apply {
-            setReferenceCounted(false)
-            acquire()
+        if (wakeLock == null) {
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SimpleCall::ActualHost")?.apply {
+                setReferenceCounted(false)
+            }
         }
+        runCatching { if (wakeLock?.isHeld != true) wakeLock?.acquire() }
+
         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            @Suppress("DEPRECATION")
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        if (wifiLock == null) {
+            val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifi?.createWifiLock(lockMode, "SimpleCall::WifiLock")?.apply {
+                setReferenceCounted(false)
+            }
         }
-        wifiLock = wifi?.createWifiLock(lockMode, "SimpleCall::WifiLock")?.apply {
-            setReferenceCounted(false)
-            acquire()
+        runCatching { if (wifiLock?.isHeld != true) wifiLock?.acquire() }
+
+        if (multicastLock == null) {
+            multicastLock = wifi?.createMulticastLock("trrn_mdns_lock")?.apply {
+                setReferenceCounted(true)
+            }
         }
-        multicastLock = wifi?.createMulticastLock("trrn_mdns_lock")?.apply {
-            setReferenceCounted(true)
-            acquire()
+        runCatching { if (multicastLock?.isHeld != true) multicastLock?.acquire() }
+
+        serviceScope.launch(Dispatchers.IO) {
+            if (RootShell.hasRoot()) {
+                val pkg = packageName
+                val cmd = buildString {
+                    append("dumpsys deviceidle whitelist +$pkg >/dev/null 2>&1 || true; ")
+                    append("am set-standby-bucket $pkg active >/dev/null 2>&1 || true; ")
+                    append("cmd appops set $pkg START_FOREGROUND allow >/dev/null 2>&1 || true; ")
+                    append("cmd appops set $pkg RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true; ")
+                    append("cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true; ")
+                    append("cmd appops set $pkg WAKE_LOCK allow >/dev/null 2>&1 || true; ")
+                    append("cmd appops set $pkg AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore >/dev/null 2>&1 || true; ")
+                    append("cmd appops set $pkg SCHEDULE_EXACT_ALARM allow >/dev/null 2>&1 || true; ")
+                    append("cmd appops set $pkg USE_FULL_SCREEN_INTENT allow >/dev/null 2>&1 || true; ")
+                    append("settings put global setting.duraspeed.enabled 0 >/dev/null 2>&1 || true; ")
+                    append("settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true; ")
+                    append("if command -v iw >/dev/null 2>&1; then iw dev wlan0 set power_save off >/dev/null 2>&1 || true; fi")
+                }
+                RootShell.exec(cmd, timeoutMs = 8_000L)
+            }
         }
+    }
+
+    private fun ensureLocksHeld() {
+        runCatching { if (wakeLock?.isHeld != true) wakeLock?.acquire() }
+        runCatching { if (wifiLock?.isHeld != true) wifiLock?.acquire() }
+    }
+
+    private fun pushDeltaSms(target: WebSocket? = null) {
+        val since = if (lastPushedSmsTimestampMs > 0L) (lastPushedSmsTimestampMs - 5_000L).coerceAtLeast(0L) else 0L
+        val entries = ContactsSmsHelper.readSmsSince(this@GatewayForegroundService, since, limit = 200)
+        if (entries.isEmpty()) return
+        val maxTs = entries.maxOfOrNull { it.timestamp } ?: 0L
+        if (maxTs > lastPushedSmsTimestampMs) lastPushedSmsTimestampMs = maxTs
+        val env = SignalingEnvelope(type = "SMS_HISTORY", messages = entries, isDelta = since > 0L)
+        if (target != null) safeSend(target, TrrnJson.encode(env)) else broadcastSignaling(env)
+    }
+
+    private fun pushDeltaCallLogs(target: WebSocket? = null) {
+        val since = if (lastPushedCallLogTimestampMs > 0L) (lastPushedCallLogTimestampMs - 5_000L).coerceAtLeast(0L) else 0L
+        val entries = ContactsSmsHelper.readCallLogSince(this@GatewayForegroundService, since, limit = 100)
+        if (entries.isEmpty()) return
+        val maxTs = entries.maxOfOrNull { it.timestamp } ?: 0L
+        if (maxTs > lastPushedCallLogTimestampMs) lastPushedCallLogTimestampMs = maxTs
+        val env = SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = entries, isDelta = since > 0L)
+        if (target != null) safeSend(target, TrrnJson.encode(env)) else broadcastToCallClients(env)
     }
 
     private fun startWebSocketServer() {
         val server = TrrnWebSocketServer(InetSocketAddress(TrrnConstants.WS_PORT))
         server.isReuseAddr = true
         server.isTcpNoDelay = true
-        server.connectionLostTimeout = 30
+        server.connectionLostTimeout = 120
         server.start()
         wsServer = server
         startClientWatchdog()
@@ -618,13 +764,13 @@ class GatewayForegroundService : Service() {
         clientWatchdogJob?.cancel()
         clientWatchdogJob = serviceScope.launch {
             while (isActive) {
-                delay(3000L)
+                delay(4000L)
+                ensureLocksHeld()
                 val now = System.currentTimeMillis()
                 if (authenticatedClients.isNotEmpty()) {
-                    val liveCall = TelecomStateRegistry.callState.value
-                    val inLiveCall = liveCall == CallState.DIALING || liveCall == CallState.RINGING || liveCall == CallState.ACTIVE
-                    val probeIdleMs = 10_000L
-                    val maxIdleMs = if (inLiveCall) 28_000L else 45_000L
+                    val inLiveCall = isCallBusy()
+                    val probeIdleMs = 15_000L
+                    val maxIdleMs = if (inLiveCall) 90_000L else 120_000L
                     val stale = mutableListOf<WebSocket>()
                     authenticatedClients.keys.forEach { ws ->
                         val last = clientLastSeenMs[ws] ?: 0L
@@ -662,7 +808,7 @@ class GatewayForegroundService : Service() {
 
                 // Safety reconciliation: ensure Android's default Phone app always matches live connection state
                 if (now - lastDialerReconcileAttemptMs > 4_000L && RootShell.hasRoot()) {
-                    val shouldBeRelay = hasCallClientConnected()
+                    val shouldBeRelay = hasCallClientConnected() && !androidLocalCallOnly
                     val currentlyRelay = DefaultDialerSwitcher.isRelayDefaultDialer(this@GatewayForegroundService)
                     if (shouldBeRelay != currentlyRelay) {
                         syncDefaultDialerImmediate(
@@ -680,7 +826,7 @@ class GatewayForegroundService : Service() {
         dialerRestoreJob?.cancel()
         dialerRestoreJob = serviceScope.launch(Dispatchers.IO) {
             if (epoch != dialerStateEpoch.get()) return@launch
-            val latestWant = hasCallClientConnected()
+            val latestWant = hasCallClientConnected() && !androidLocalCallOnly
             val changed = if (latestWant) {
                 val wasRelay = DefaultDialerSwitcher.isRelayDefaultDialer(this@GatewayForegroundService)
                 val ok = DefaultDialerSwitcher.switchToRelayDialer(this@GatewayForegroundService, prefs)
@@ -700,7 +846,7 @@ class GatewayForegroundService : Service() {
                     false
                 }
             }
-            if (hasCallClientConnected() != latestWant) {
+            if ((hasCallClientConnected() && !androidLocalCallOnly) != latestWant) {
                 syncDefaultDialerImmediate("state changed during switch", refreshAfter = true)
                 return@launch
             }
@@ -717,51 +863,72 @@ class GatewayForegroundService : Service() {
         if (anyCallClientLeft) return
 
         val liveCall = TelecomStateRegistry.callState.value
-        val dir = TelecomStateRegistry.callDirection.value
-        val isIncomingRinging = liveCall == CallState.RINGING && dir == "in"
-        val inActiveTalk = liveCall == CallState.DIALING || liveCall == CallState.ACTIVE || (liveCall == CallState.RINGING && dir != "in")
-        disconnectCleanupJob?.cancel()
+        cancelIncomingAckAndFallbackRing()
+        audioBridge.stopBridge()
+        udpTxQueue.clear()
+        restoreNormalAudioMode()
 
-        if (isIncomingRinging) {
-            cancelIncomingAckAndFallbackRing()
-            audioBridge.stopBridge()
-            restoreNormalAudioMode()
-            syncDefaultDialerImmediate("incoming call while disconnected")
-        } else if (inActiveTalk) {
-            appendLog("Phone app lost mid-call — ending call in 4.5s unless Phone reconnects...")
-            disconnectCleanupJob = serviceScope.launch {
-                delay(4500L)
-                if (!hasCallClientConnected()) {
-                    val stillLive = TelecomStateRegistry.callState.value
-                    if (stillLive == CallState.DIALING || stillLive == CallState.RINGING || stillLive == CallState.ACTIVE) {
-                        lastCallEndedAtMs = System.currentTimeMillis()
-                        TelecomStateRegistry.hangupActiveCall(this@GatewayForegroundService, force = true)
-                        appendLog("Connection lost — call ended on Actual phone.")
-                    }
-                    audioBridge.stopBridge()
-                    restoreNormalAudioMode()
-                    syncDefaultDialerImmediate("call lost")
-                }
+        if (isCallStateLive(liveCall)) {
+            if (androidLocalCallOnly) {
+                // Started on Android before iPhone connected — leave Android's own call alone
+                syncDefaultDialerImmediate("android-local call running on disconnect")
+                appendLog("iPhone disconnected — pre-existing Android call continues untouched.")
+            } else {
+                // Relayed call owned by iPhone — cut it immediately on Android too
+                lastCallEndedAtMs = System.currentTimeMillis()
+                TelecomStateRegistry.hangupActiveCall(this@GatewayForegroundService, force = true)
+                androidLocalCallOnly = false
+                syncDefaultDialerImmediate("relayed call cut on disconnect")
+                appendLog("iPhone disconnected mid-call — call cut immediately on both phones.")
             }
         } else {
-            audioBridge.stopBridge()
-            restoreNormalAudioMode()
+            androidLocalCallOnly = false
             // Restore real Phone app immediately on disconnect so Android calls ring right away
             syncDefaultDialerImmediate("iPhone disconnected")
         }
     }
 
+    private fun startUdpTxThread() {
+        if (udpTxRunning && udpTxThread?.isAlive == true) return
+        udpTxRunning = true
+        udpTxThread = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            while (udpTxRunning && !Thread.currentThread().isInterrupted) {
+                val pcmFrame = try {
+                    udpTxQueue.poll(25L, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                } ?: continue
+                val target = lastTerminalUdpAddress ?: continue
+                val sock = udpSocket ?: continue
+                val encrypted = udpCipher?.encryptFrame(
+                    pcmFrame,
+                    udpSequence.incrementAndGet(),
+                    (System.currentTimeMillis() and 0x7FFFFFFFL).toInt()
+                ) ?: continue
+                runCatching {
+                    sock.send(DatagramPacket(encrypted, encrypted.size, target))
+                }
+            }
+        }, "SimpleCall-UdpTx").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun startUdpRelay() {
+        startUdpTxThread()
         serviceScope.launch {
             runCatching {
                 val sock = DatagramSocket(TrrnConstants.UDP_PORT)
                 // DSCP EF (0xB8) puts voice packets in the highest-priority Wi-Fi WMM AC_VO queue
                 runCatching { sock.trafficClass = 0xB8 }
-                runCatching { sock.receiveBufferSize = 65536 }
-                runCatching { sock.sendBufferSize = 65536 }
+                runCatching { sock.receiveBufferSize = 262_144 }
+                runCatching { sock.sendBufferSize = 262_144 }
                 udpSocket = sock
                 val buffer = ByteArray(2048)
                 val packet = DatagramPacket(buffer, buffer.size)
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
                 while (true) {
                     sock.receive(packet)
                     lastTerminalUdpAddress = InetSocketAddress(packet.address, packet.port)
@@ -855,15 +1022,12 @@ class GatewayForegroundService : Service() {
         if (!forceRestart && audioBridge.isCapturing()) {
             return
         }
+        udpTxQueue.clear()
+        startUdpTxThread()
         val report = audioBridge.startBridge(serviceScope) { pcmFrame ->
-            val target = lastTerminalUdpAddress ?: return@startBridge
-            val encrypted = udpCipher?.encryptFrame(
-                pcmFrame,
-                udpSequence.incrementAndGet(),
-                (System.currentTimeMillis() and 0x7FFFFFFFL).toInt()
-            ) ?: return@startBridge
-            runCatching {
-                udpSocket?.send(DatagramPacket(encrypted, encrypted.size, target))
+            if (!udpTxQueue.offer(pcmFrame)) {
+                udpTxQueue.poll()
+                udpTxQueue.offer(pcmFrame)
             }
         }
         // Re-apply silence after AudioTrack/AudioRecord open in case the ROM resets call volume
@@ -929,9 +1093,33 @@ class GatewayForegroundService : Service() {
 
                 // When no Phone client is connected, leave Actual phone to work completely like a normal phone
                 if (!hasCallClientConnected()) {
+                    if (isCallStateLive(callState)) {
+                        androidLocalCallOnly = true
+                    } else {
+                        androidLocalCallOnly = false
+                    }
                     audioBridge.stopBridge()
                     if (callState == CallState.RINGING && DefaultDialerSwitcher.isRelayDefaultDialer(this@GatewayForegroundService)) {
                         syncDefaultDialerImmediate("call arrived while disconnected")
+                    }
+                    return@collect
+                }
+
+                // Never hijack or forward a call that started on Android before iPhone connected (or after disconnect).
+                if (androidLocalCallOnly) {
+                    if (!isCallStateLive(callState)) {
+                        androidLocalCallOnly = false
+                        appendLog("Android-local call ended — ready to relay future calls to iPhone.")
+                        syncDefaultDialerImmediate("Android-local call ended")
+                        if (pendingPostCallDeltaSync) {
+                            pendingPostCallDeltaSync = false
+                            serviceScope.launch {
+                                delay(1500)
+                                if (isCallBusy() || authenticatedClients.isEmpty()) return@launch
+                                if (hasCallClientConnected()) pushDeltaCallLogs()
+                                pushDeltaSms()
+                            }
+                        }
                     }
                     return@collect
                 }
@@ -982,18 +1170,27 @@ class GatewayForegroundService : Service() {
                     ensureRelayAudioStarted(
                         forceRestart = audioBridge.hasSilentCaptureWarning() || !audioBridge.isCapturing()
                     )
+                    audioBridge.refreshUplinkVolume()
                 } else if (callState == CallState.ENDED || callState == CallState.FAILED || callState == CallState.IDLE) {
                     if (callState == CallState.ENDED || callState == CallState.FAILED) {
                         lastCallEndedAtMs = System.currentTimeMillis()
                     }
                     audioBridge.stopBridge()
+                    udpTxQueue.clear()
                     restoreNormalAudioMode()
                     broadcastToCallClients(SignalingEnvelope(type = "AUDIO_STOP", reason = callState.name))
-                    if (callState == CallState.ENDED || callState == CallState.FAILED) {
+                    if (callState == CallState.ENDED || callState == CallState.FAILED || pendingPostCallDeltaSync) {
+                        val flushPending = pendingPostCallDeltaSync
+                        pendingPostCallDeltaSync = false
                         serviceScope.launch {
-                            delay(1000)
-                            val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
-                            broadcastToCallClients(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs))
+                            delay(1500)
+                            if (isCallBusy() || authenticatedClients.isEmpty()) return@launch
+                            if (hasCallClientConnected()) {
+                                pushDeltaCallLogs()
+                            }
+                            if (flushPending) {
+                                pushDeltaSms()
+                            }
                         }
                     }
                 }
@@ -1003,23 +1200,50 @@ class GatewayForegroundService : Service() {
         serviceScope.launch {
             SmsEventBus.events.collect { sms ->
                 appendLog("Text message received from ${sms.from}")
+                if (sms.timestampMs > lastPushedSmsTimestampMs) {
+                    lastPushedSmsTimestampMs = sms.timestampMs
+                }
                 if (authenticatedClients.isNotEmpty()) {
-                    broadcastSignaling(
-                        SignalingEnvelope(
-                            type = "SMS_RECEIVED",
-                            from = sms.from,
-                            preview = sms.body,
-                            timestamp = sms.timestampMs,
-                            simSlot = _state.value.activeSimSlot
+                    if (isCallBusy()) {
+                        // Never stall live voice calls with SMS traffic; flush via delta sync after hangup
+                        pendingPostCallDeltaSync = true
+                    } else {
+                        broadcastSignaling(
+                            SignalingEnvelope(
+                                type = "SMS_RECEIVED",
+                                from = sms.from,
+                                preview = sms.body,
+                                timestamp = sms.timestampMs,
+                                simSlot = _state.value.activeSimSlot
+                            )
                         )
-                    )
-                    val live = TelecomStateRegistry.callState.value
-                    if (live != CallState.DIALING && live != CallState.RINGING && live != CallState.ACTIVE) {
-                        delay(1200)
-                        val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService).takeLast(120)
-                        broadcastSignaling(SignalingEnvelope(type = "SMS_HISTORY", messages = history))
                     }
                 }
+            }
+        }
+    }
+
+    private fun resetUssdTimeout(reqId: String, code: String, simSlot: Int, timeoutMs: Long = 60_000L) {
+        ussdTimeoutJob?.cancel()
+        ussdTimeoutJob = serviceScope.launch {
+            delay(timeoutMs)
+            if (activeUssdRequestId == reqId && !cancelledUssdRequestIds.contains(reqId)) {
+                activeUssdRequestId = null
+                InteractiveUssdBridge.cancelSession()
+                _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
+                appendLog("USSD $code timed out after ${timeoutMs / 1000}s.")
+                broadcastSignaling(
+                    SignalingEnvelope(
+                        type = "USSD_STATE",
+                        state = "error",
+                        ussdCode = code,
+                        simSlot = simSlot,
+                        requestId = reqId,
+                        message = "No response from carrier after ${timeoutMs / 1000} seconds.",
+                        canReply = false,
+                        canCancel = false
+                    )
+                )
             }
         }
     }
@@ -1029,8 +1253,9 @@ class GatewayForegroundService : Service() {
         val code = EmergencyGuard.sanitize(rawCode)
         val simSlot = requestedSlot.coerceIn(0, 1)
         val reqId = requestId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        InteractiveUssdBridge.cancelSession()
         activeUssdRequestId = reqId
-        val runningMsg = "Waiting for carrier response for $code on SIM ${simSlot + 1}. Carrier USSD has no cancel option while running."
+        val runningMsg = "Running $code on SIM ${simSlot + 1}..."
         _state.value = _state.value.copy(
             activeSimSlot = simSlot,
             activeUssdCode = code,
@@ -1044,29 +1269,13 @@ class GatewayForegroundService : Service() {
                 ussdCode = code,
                 simSlot = simSlot,
                 requestId = reqId,
-                message = runningMsg
+                message = runningMsg,
+                canReply = false,
+                canCancel = true
             )
         )
 
-        ussdTimeoutJob?.cancel()
-        ussdTimeoutJob = serviceScope.launch {
-            delay(35_000L)
-            if (activeUssdRequestId == reqId && !cancelledUssdRequestIds.contains(reqId)) {
-                activeUssdRequestId = null
-                _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-                appendLog("USSD $code timed out after 35s.")
-                broadcastSignaling(
-                    SignalingEnvelope(
-                        type = "USSD_STATE",
-                        state = "error",
-                        ussdCode = code,
-                        simSlot = simSlot,
-                        requestId = reqId,
-                        message = "No response from carrier after 35 seconds."
-                    )
-                )
-            }
-        }
+        resetUssdTimeout(reqId, code, simSlot, 35_000L)
 
         val baseTm = getSystemService(TelephonyManager::class.java)
         val sm = getSystemService(SubscriptionManager::class.java)
@@ -1084,7 +1293,9 @@ class GatewayForegroundService : Service() {
                     ussdCode = code,
                     simSlot = simSlot,
                     requestId = reqId,
-                    message = "Mobile network unavailable for USSD."
+                    message = "Mobile network unavailable for USSD.",
+                    canReply = false,
+                    canCancel = false
                 )
             )
             return
@@ -1098,7 +1309,7 @@ class GatewayForegroundService : Service() {
                     _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
                 }
                 if (cancelledUssdRequestIds.contains(reqId)) {
-                    appendLog("Ignored late USSD $code response (already hidden).")
+                    appendLog("Ignored late USSD $code response (already closed).")
                     return
                 }
                 val text = response.toString()
@@ -1110,26 +1321,56 @@ class GatewayForegroundService : Service() {
                         ussdCode = code,
                         simSlot = simSlot,
                         requestId = reqId,
-                        message = text
+                        message = text,
+                        canReply = false,
+                        canCancel = false
                     )
                 )
             }
 
             override fun onReceiveUssdResponseFailed(telephonyManager: TelephonyManager, request: String, failureCode: Int) {
+                if (cancelledUssdRequestIds.contains(reqId)) {
+                    ussdTimeoutJob?.cancel()
+                    if (activeUssdRequestId == reqId) {
+                        activeUssdRequestId = null
+                        _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
+                    }
+                    appendLog("Ignored late USSD $code error (already closed).")
+                    return
+                }
+                // Interactive menu USSD codes (like *786#) cause Android's single-shot API to fail with USSD_RETURN_FAILURE.
+                // Seamlessly fall back to the interactive USSD session bridge so menus & replies work end-to-end.
+                if (failureCode != TelephonyManager.USSD_ERROR_SERVICE_UNAVAIL) {
+                    appendLog("USSD $code requires interactive session (code $failureCode) — launching menu bridge...")
+                    broadcastSignaling(
+                        SignalingEnvelope(
+                            type = "USSD_STATE",
+                            state = "running",
+                            ussdCode = code,
+                            simSlot = simSlot,
+                            requestId = reqId,
+                            message = "Opening interactive carrier menu for $code...",
+                            canReply = false,
+                            canCancel = true
+                        )
+                    )
+                    resetUssdTimeout(reqId, code, simSlot, 60_000L)
+                    InteractiveUssdBridge.startSession(
+                        context = this@GatewayForegroundService,
+                        scope = serviceScope,
+                        code = code,
+                        simSlot = simSlot,
+                        requestId = reqId
+                    )
+                    return
+                }
+
                 ussdTimeoutJob?.cancel()
                 if (activeUssdRequestId == reqId) {
                     activeUssdRequestId = null
                     _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
                 }
-                if (cancelledUssdRequestIds.contains(reqId)) {
-                    appendLog("Ignored late USSD $code error (already hidden).")
-                    return
-                }
-                val errText = when (failureCode) {
-                    TelephonyManager.USSD_ERROR_SERVICE_UNAVAIL -> "Carrier USSD service unavailable."
-                    TelephonyManager.USSD_RETURN_FAILURE -> "Carrier returned an error for $code."
-                    else -> "USSD failed (code $failureCode)."
-                }
+                val errText = "Carrier USSD service unavailable."
                 appendLog("USSD $code failed: $errText")
                 broadcastSignaling(
                     SignalingEnvelope(
@@ -1138,7 +1379,9 @@ class GatewayForegroundService : Service() {
                         ussdCode = code,
                         simSlot = simSlot,
                         requestId = reqId,
-                        message = errText
+                        message = errText,
+                        canReply = false,
+                        canCancel = false
                     )
                 )
             }
@@ -1147,21 +1390,15 @@ class GatewayForegroundService : Service() {
         runCatching {
             tm.sendUssdRequest(code, callback, Handler(Looper.getMainLooper()))
         }.onFailure { err ->
-            ussdTimeoutJob?.cancel()
-            activeUssdRequestId = null
-            _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
-            if (!cancelledUssdRequestIds.contains(reqId)) {
-                broadcastSignaling(
-                    SignalingEnvelope(
-                        type = "USSD_STATE",
-                        state = "error",
-                        ussdCode = code,
-                        simSlot = simSlot,
-                        requestId = reqId,
-                        message = err.message ?: "Unable to run USSD code."
-                    )
-                )
-            }
+            appendLog("sendUssdRequest threw (${err.message}) — trying interactive menu bridge for $code...")
+            resetUssdTimeout(reqId, code, simSlot, 60_000L)
+            InteractiveUssdBridge.startSession(
+                context = this@GatewayForegroundService,
+                scope = serviceScope,
+                code = code,
+                simSlot = simSlot,
+                requestId = reqId
+            )
         }
     }
 
@@ -1430,9 +1667,12 @@ class GatewayForegroundService : Service() {
     override fun onDestroy() {
         TelecomStateRegistry.onEarlyCallAudioGuard = null
         TelecomStateRegistry.isActorConnected = false
+        androidLocalCallOnly = false
         ussdTimeoutJob?.cancel()
+        InteractiveUssdBridge.cancelSession()
+        InteractiveUssdBridge.onEvent = null
+        InteractiveUssdBridge.onLog = null
         discoveryBeaconJob?.cancel()
-        disconnectCleanupJob?.cancel()
         dialerRestoreJob?.cancel()
         clientWatchdogJob?.cancel()
         clientSyncJobs.values.forEach { it.cancel() }
@@ -1450,6 +1690,10 @@ class GatewayForegroundService : Service() {
         runCatching { smsObserver?.let { contentResolver.unregisterContentObserver(it) } }
         runCatching { callLogObserver?.let { contentResolver.unregisterContentObserver(it) } }
         audioBridge.stopBridge()
+        udpTxRunning = false
+        udpTxThread?.interrupt()
+        udpTxThread = null
+        udpTxQueue.clear()
         restoreNormalAudioMode()
         runCatching { wsServer?.stop(500) }
         runCatching { udpSocket?.close() }
@@ -1514,10 +1758,17 @@ class GatewayForegroundService : Service() {
                         authenticatedClients[conn] = clientId
                         clientLastSeenMs[conn] = System.currentTimeMillis()
                         if (!isMessagesOnly) {
-                            disconnectCleanupJob?.cancel()
-                            disconnectCleanupJob = null
-                            TelecomStateRegistry.isActorConnected = true
-                            syncDefaultDialerImmediate("AUTH", refreshAfter = replacedSockets.isEmpty())
+                            val liveCallAtAuth = TelecomStateRegistry.callState.value
+                            if (isCallStateLive(liveCallAtAuth)) {
+                                // Call was already ringing or active on Android before iPhone connected — never pass it to iPhone.
+                                androidLocalCallOnly = true
+                                TelecomStateRegistry.isActorConnected = true
+                                appendLog("iPhone connected during an active Android call — keeping that call on Android only until ended.")
+                            } else {
+                                androidLocalCallOnly = false
+                                TelecomStateRegistry.isActorConnected = true
+                                syncDefaultDialerImmediate("AUTH", refreshAfter = replacedSockets.isEmpty())
+                            }
                         }
                         prefs.setGatewayBound(true)
                         val connectedSsid = smartNetworkManager?.readCurrentWifiSsid()
@@ -1557,49 +1808,24 @@ class GatewayForegroundService : Service() {
                         )
                         safeSend(conn, TrrnJson.encode(buildHostStatusEnvelope()))
                         if (!isMessagesOnly) {
-                            val liveState = TelecomStateRegistry.callState.value
-                            if (liveState == CallState.DIALING || liveState == CallState.RINGING || liveState == CallState.ACTIVE) {
-                                safeSend(
-                                    conn,
-                                    TrrnJson.encode(
-                                        SignalingEnvelope(
-                                            type = "CALL_STATE",
-                                            state = liveState.name,
-                                            number = TelecomStateRegistry.activeNumber.value.orEmpty(),
-                                            simSlot = _state.value.activeSimSlot,
-                                            direction = TelecomStateRegistry.callDirection.value,
-                                            requestId = TelecomStateRegistry.activeRequestId.value,
-                                            timestamp = System.currentTimeMillis()
-                                        )
+                            // Always report IDLE on connect when Android owns a local call; never hijack an existing call.
+                            safeSend(
+                                conn,
+                                TrrnJson.encode(
+                                    SignalingEnvelope(
+                                        type = "CALL_STATE",
+                                        state = CallState.IDLE.name,
+                                        number = "",
+                                        simSlot = _state.value.activeSimSlot,
+                                        direction = "out",
+                                        timestamp = System.currentTimeMillis()
                                     )
                                 )
-                                if (liveState == CallState.DIALING || liveState == CallState.ACTIVE) {
-                                    serviceScope.launch {
-                                        engageSilentRelayAudioMode()
-                                        ensureRelayAudioStarted(forceRestart = !audioBridge.isCapturing())
-                                    }
-                                }
-                            }
+                            )
                         }
                         clientSyncJobs.remove(conn)?.cancel()
-                        clientSyncJobs[conn] = serviceScope.launch {
-                            // Let AUTH_OK + HOST_STATUS flush instantly before pushing initial data in small steps
-                            delay(200L)
-                            if (!conn.isOpen || !authenticatedClients.containsKey(conn)) return@launch
-                            // Never choke a live call's reconnect socket with large call log / SMS payloads
-                            val liveNow = TelecomStateRegistry.callState.value
-                            if (liveNow == CallState.DIALING || liveNow == CallState.RINGING || liveNow == CallState.ACTIVE) {
-                                return@launch
-                            }
-                            if (!isMessagesOnly) {
-                                val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
-                                safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs)))
-                                delay(120L)
-                            }
-                            if (!conn.isOpen || !authenticatedClients.containsKey(conn)) return@launch
-                            val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService).takeLast(400)
-                            safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
-                        }
+                        // Do NOT blast 400 old SMS / 500 call logs on every connect!
+                        // The iPhone requests only deltas via SYNC_SMS / SYNC_CALL_LOG with sinceTimestamp.
                     } else {
                         appendLog("Wrong passcode entered on Actor phone")
                         safeSend(
@@ -1619,6 +1845,33 @@ class GatewayForegroundService : Service() {
                         safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "ERROR", code = "UNAUTHORIZED", message = "Phones are not paired yet.")))
                         return
                     }
+                    if (androidLocalCallOnly && isCallStateLive(TelecomStateRegistry.callState.value)) {
+                        safeSend(
+                            conn,
+                            TrrnJson.encode(
+                                SignalingEnvelope(
+                                    type = "CALL_STATE",
+                                    state = CallState.FAILED.name,
+                                    number = env.number.orEmpty(),
+                                    simSlot = env.simSlot ?: 0,
+                                    requestId = env.requestId,
+                                    reason = "android_call_active",
+                                    timestamp = System.currentTimeMillis()
+                                )
+                            )
+                        )
+                        safeSend(
+                            conn,
+                            TrrnJson.encode(
+                                SignalingEnvelope(
+                                    type = "ERROR",
+                                    code = "CALL_BUSY_ANDROID",
+                                    message = "A call is already running on Android. End it on Android first."
+                                )
+                            )
+                        )
+                        return
+                    }
                     // Offload Telecom & audio silencing so the WebSocket reader thread never stalls
                     val num = env.number.orEmpty()
                     val slot = env.simSlot ?: 0
@@ -1636,6 +1889,49 @@ class GatewayForegroundService : Service() {
                         executeUssdRequest(code, slot, reqId)
                     }
                 }
+                "USSD_REPLY" -> {
+                    if (!authenticatedClients.containsKey(conn)) return
+                    val replyText = env.message.orEmpty().trim()
+                    val reqId = env.requestId ?: activeUssdRequestId
+                    val code = env.ussdCode ?: _state.value.activeUssdCode.orEmpty()
+                    val slot = env.simSlot ?: _state.value.activeSimSlot
+                    if (replyText.isEmpty() || reqId.isNullOrBlank()) return
+                    serviceScope.launch(Dispatchers.Main) {
+                        val sent = InteractiveUssdBridge.sendReply(replyText)
+                        if (sent) {
+                            resetUssdTimeout(reqId, code, slot, 60_000L)
+                            broadcastSignaling(
+                                SignalingEnvelope(
+                                    type = "USSD_STATE",
+                                    state = "running",
+                                    ussdCode = code,
+                                    simSlot = slot,
+                                    requestId = reqId,
+                                    message = "Sending reply \"$replyText\"...",
+                                    canReply = false,
+                                    canCancel = true
+                                )
+                            )
+                            appendLog("USSD reply sent for $code.")
+                        } else {
+                            ussdTimeoutJob?.cancel()
+                            activeUssdRequestId = null
+                            _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
+                            broadcastSignaling(
+                                SignalingEnvelope(
+                                    type = "USSD_STATE",
+                                    state = "error",
+                                    ussdCode = code,
+                                    simSlot = slot,
+                                    requestId = reqId,
+                                    message = "Carrier menu closed or unavailable. Dial $code again.",
+                                    canReply = false,
+                                    canCancel = false
+                                )
+                            )
+                        }
+                    }
+                }
                 "USSD_CANCEL" -> {
                     if (!authenticatedClients.containsKey(conn)) return
                     val cancelId = env.requestId
@@ -1646,16 +1942,17 @@ class GatewayForegroundService : Service() {
                         ussdTimeoutJob?.cancel()
                         ussdTimeoutJob = null
                         activeUssdRequestId = null
+                        InteractiveUssdBridge.cancelSession()
                         _state.value = _state.value.copy(activeUssdCode = null, activeUssdMessage = null)
                     }
-                    appendLog("USSD hidden/ignored from Actor phone.")
+                    appendLog("USSD session cancelled from Actor phone.")
                 }
                 "INCOMING_ACK" -> {
                     if (!authenticatedClients.containsKey(conn)) return
                     handleIncomingAck(env.requestId)
                 }
                 "ANSWER" -> {
-                    if (!authenticatedClients.containsKey(conn)) return
+                    if (!authenticatedClients.containsKey(conn) || androidLocalCallOnly) return
                     cancelIncomingAckAndFallbackRing()
                     serviceScope.launch(Dispatchers.Default) {
                         TelecomStateRegistry.answerIncomingCall()
@@ -1663,7 +1960,7 @@ class GatewayForegroundService : Service() {
                     appendLog("Incoming call answered from Actor phone.")
                 }
                 "REJECT" -> {
-                    if (!authenticatedClients.containsKey(conn)) return
+                    if (!authenticatedClients.containsKey(conn) || androidLocalCallOnly) return
                     cancelIncomingAckAndFallbackRing()
                     lastCallEndedAtMs = System.currentTimeMillis()
                     val reqId = env.requestId
@@ -1684,7 +1981,7 @@ class GatewayForegroundService : Service() {
                     appendLog("Incoming call declined from Actor phone.")
                 }
                 "HANGUP" -> {
-                    if (!authenticatedClients.containsKey(conn)) return
+                    if (!authenticatedClients.containsKey(conn) || androidLocalCallOnly) return
                     lastCallEndedAtMs = System.currentTimeMillis()
                     val reqId = env.requestId
                     serviceScope.launch(Dispatchers.Default) {
@@ -1705,6 +2002,7 @@ class GatewayForegroundService : Service() {
                 }
                 "SYNC_CONTACTS" -> {
                     if (!authenticatedClients.containsKey(conn)) return
+                    if (isCallBusy()) return
                     serviceScope.launch {
                         val contacts = ContactsSmsHelper.readContacts(this@GatewayForegroundService)
                         safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "CONTACTS_DATA", contacts = contacts)))
@@ -1712,16 +2010,48 @@ class GatewayForegroundService : Service() {
                 }
                 "SYNC_SMS" -> {
                     if (!authenticatedClients.containsKey(conn)) return
+                    if (isCallBusy()) {
+                        pendingPostCallDeltaSync = true
+                        return
+                    }
+                    val since = (env.sinceTimestamp ?: 0L).coerceAtLeast(0L)
                     serviceScope.launch {
-                        val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
-                        safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
+                        val history = ContactsSmsHelper.readSmsSince(this@GatewayForegroundService, since, limit = if (since > 0L) 200 else 400)
+                        val maxTs = history.maxOfOrNull { it.timestamp } ?: 0L
+                        if (maxTs > lastPushedSmsTimestampMs) lastPushedSmsTimestampMs = maxTs
+                        safeSend(
+                            conn,
+                            TrrnJson.encode(
+                                SignalingEnvelope(
+                                    type = "SMS_HISTORY",
+                                    messages = history,
+                                    isDelta = since > 0L
+                                )
+                            )
+                        )
                     }
                 }
                 "SYNC_CALL_LOG" -> {
                     if (!authenticatedClients.containsKey(conn)) return
+                    if (isCallBusy()) {
+                        pendingPostCallDeltaSync = true
+                        return
+                    }
+                    val since = (env.sinceTimestamp ?: 0L).coerceAtLeast(0L)
                     serviceScope.launch {
-                        val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
-                        safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs)))
+                        val logs = ContactsSmsHelper.readCallLogSince(this@GatewayForegroundService, since, limit = if (since > 0L) 100 else 300)
+                        val maxTs = logs.maxOfOrNull { it.timestamp } ?: 0L
+                        if (maxTs > lastPushedCallLogTimestampMs) lastPushedCallLogTimestampMs = maxTs
+                        safeSend(
+                            conn,
+                            TrrnJson.encode(
+                                SignalingEnvelope(
+                                    type = "CALL_LOG_DATA",
+                                    callLogs = logs,
+                                    isDelta = since > 0L
+                                )
+                            )
+                        )
                     }
                 }
                 "SEND_SMS" -> {

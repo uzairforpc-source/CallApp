@@ -2,9 +2,10 @@ import Foundation
 import UserNotifications
 import AudioToolbox
 import AVFoundation
+import CoreMedia
 import UIKit
 
-final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
+final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate, AVAudioPlayerDelegate {
     static let shared = NotificationHelper()
 
     static let incomingCallCategory = "TRRN_INCOMING_CALL"
@@ -17,8 +18,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
     static let otpMessageCategory = "TRRN_OTP_MESSAGE"
     static let actionCopyOtp = "TRRN_ACTION_COPY_OTP"
 
-    private static let ringtoneFileName = "trrn_ring.wav"
-    private static let smsSoundFileName = "trrn_sms.wav"
+    private static let customRingtoneBaseName = "trrn_custom_ringtone"
     private static let smsIconFileName = "trrn_sms_bubble.png"
     private static let otpIconFileName = "trrn_otp_shield.png"
 
@@ -29,10 +29,10 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
     var onOpenRecents: (() -> Void)?
 
     private var ringPlayer: AVAudioPlayer?
+    private var previewPlayer: AVAudioPlayer?
+    private var onPreviewFinished: (() -> Void)?
     private var vibrateTimer: Timer?
-    private var ringtoneWavData: Data?
-    private var notificationRingtoneReady: Bool = false
-    private var smsSoundReady: Bool = false
+    private var availableSounds: Set<String> = []
     private var smsIconMasterUrl: URL?
     private var otpIconMasterUrl: URL?
 
@@ -44,8 +44,8 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
 
-        prepareRingtoneFileIfNeeded()
-        prepareSmsSoundAndIconsIfNeeded()
+        prepareRingtoneFilesIfNeeded()
+        prepareSmsSoundsAndIconsIfNeeded()
 
         // Incoming Call category with Accept & Decline buttons
         let answer = UNNotificationAction(
@@ -110,65 +110,156 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    // MARK: - True Looping Dual-Tone Phone Ringtone
+    // MARK: - Library/Sounds Helpers
 
-    private func prepareRingtoneFileIfNeeded() {
-        let data = ringtoneWavData ?? Self.generateClassicRingtoneWav(durationSec: 4.0)
-        ringtoneWavData = data
-
+    private func soundsDirectoryUrl() -> URL? {
         let fm = FileManager.default
-        guard let libraryDir = fm.urls(for: .libraryDirectory, in: .userDomainMask).first else { return }
+        guard let libraryDir = fm.urls(for: .libraryDirectory, in: .userDomainMask).first else { return nil }
         let soundsDir = libraryDir.appendingPathComponent("Sounds", isDirectory: true)
-        do {
-            try fm.createDirectory(at: soundsDir, withIntermediateDirectories: true)
-            let target = soundsDir.appendingPathComponent(Self.ringtoneFileName)
-            if !fm.fileExists(atPath: target.path) {
-                // Generate a fuller 12-second looping banner ringtone so lock-screen alerts actually ring
-                let longWav = Self.generateClassicRingtoneWav(durationSec: 12.0)
-                try longWav.write(to: target, options: .atomic)
+        try? fm.createDirectory(at: soundsDir, withIntermediateDirectories: true)
+        return soundsDir
+    }
+
+    private func soundUrl(for fileName: String) -> URL? {
+        soundsDirectoryUrl()?.appendingPathComponent(fileName)
+    }
+
+    func customRingtoneExists(fileName: String?) -> Bool {
+        guard let fileName, !fileName.isEmpty, let url = soundUrl(for: fileName) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// Returns the filename inside Library/Sounds for CallKit & notifications, or nil for iPhone default.
+    func soundFileNameForCallKit(preset: RingtonePreset, customFileName: String?) -> String? {
+        switch preset {
+        case .systemDefault:
+            return nil
+        case .custom:
+            if let customFileName, customRingtoneExists(fileName: customFileName) {
+                return customFileName
             }
-            notificationRingtoneReady = true
-        } catch {
-            notificationRingtoneReady = false
+            return RingtonePreset.classic.soundFileName
+        case .classic, .marimba, .chime, .pulse:
+            guard let name = preset.soundFileName else { return nil }
+            if availableSounds.contains(name) || customRingtoneExists(fileName: name) {
+                return name
+            }
+            return nil
         }
     }
 
-    /// Synthesizes a classic warm dual-tone telephone ringtone (440Hz + 480Hz, 1.8s ring / 2.2s pause)
-    /// as 16-bit mono PCM WAV so fallback ringing sounds like a real phone call instead of a notification beep.
-    private static func generateClassicRingtoneWav(durationSec: Double) -> Data {
-        let sampleRate = 16000
-        let totalSamples = Int(Double(sampleRate) * durationSec)
-        let cycleSamples = sampleRate * 4 // 1.8s ring + 2.2s silence
-        let ringSamples = Int(Double(sampleRate) * 1.8)
-        let fadeSamples = Int(Double(sampleRate) * 0.04)
-
-        var pcm = Data(capacity: totalSamples * 2)
-        for i in 0..<totalSamples {
-            let pos = i % cycleSamples
-            var sampleVal: Double = 0
-            if pos < ringSamples {
-                let t = Double(i) / Double(sampleRate)
-                let wave = 0.42 * sin(2.0 * .pi * 440.0 * t)
-                    + 0.42 * sin(2.0 * .pi * 480.0 * t)
-                    + 0.08 * sin(2.0 * .pi * 880.0 * t)
-                // Gentle 16 Hz bell shimmer + smooth fade-in/out to avoid clicks
-                let shimmer = 0.85 + 0.15 * sin(2.0 * .pi * 16.0 * t)
-                let env: Double
-                if pos < fadeSamples {
-                    env = Double(pos) / Double(fadeSamples)
-                } else if pos > ringSamples - fadeSamples {
-                    env = Double(ringSamples - pos) / Double(fadeSamples)
-                } else {
-                    env = 1.0
-                }
-                sampleVal = wave * shimmer * env * 0.65
+    /// Imports a user-selected audio file into Library/Sounds as a CallKit/notification-safe sound (<= 28s).
+    func importCustomRingtone(from sourceURL: URL, completion: @escaping (Result<String, Error>) -> Void) {
+        let needsScope = sourceURL.startAccessingSecurityScopedResource()
+        let finish: (Result<String, Error>) -> Void = { result in
+            if needsScope {
+                sourceURL.stopAccessingSecurityScopedResource()
             }
-            let clamped = max(-1.0, min(1.0, sampleVal))
-            var int16 = Int16(clamped * 32767.0).littleEndian
-            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+            DispatchQueue.main.async {
+                completion(result)
+            }
         }
 
-        // Build standard 44-byte RIFF/WAVE header
+        guard let soundsDir = soundsDirectoryUrl() else {
+            finish(.failure(NSError(domain: "SimpleCallRingtone", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to access app Sounds folder."])))
+            return
+        }
+
+        let fm = FileManager.default
+        let ext = sourceURL.pathExtension.lowercased()
+        let directSafeExts: Set<String> = ["wav", "caf", "aif", "aiff"]
+        let durationSec = AVURLAsset(url: sourceURL).duration.seconds
+        let needsTrim = durationSec.isFinite && durationSec > 29.0
+
+        // Clean any previously imported custom ringtones
+        func removeOldCustomFiles() {
+            if let items = try? fm.contentsOfDirectory(at: soundsDir, includingPropertiesForKeys: nil) {
+                for item in items where item.lastPathComponent.hasPrefix(Self.customRingtoneBaseName) {
+                    try? fm.removeItem(at: item)
+                    availableSounds.remove(item.lastPathComponent)
+                }
+            }
+        }
+
+        if directSafeExts.contains(ext) && !needsTrim {
+            let destName = "\(Self.customRingtoneBaseName).\(ext)"
+            let destUrl = soundsDir.appendingPathComponent(destName)
+            do {
+                removeOldCustomFiles()
+                try fm.copyItem(at: sourceURL, to: destUrl)
+                availableSounds.insert(destName)
+                finish(.success(destName))
+            } catch {
+                finish(.failure(error))
+            }
+            return
+        }
+
+        // Convert (.mp3, .m4a, etc.) or trim (>29s) into CallKit-compatible M4A capped at 28 seconds
+        let destName = "\(Self.customRingtoneBaseName).m4a"
+        let destUrl = soundsDir.appendingPathComponent(destName)
+        let asset = AVURLAsset(url: sourceURL)
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            finish(.failure(NSError(domain: "SimpleCallRingtone", code: 2, userInfo: [NSLocalizedDescriptionKey: "Unsupported audio format. Choose a WAV, M4A, MP3, or CAF file."])))
+            return
+        }
+
+        removeOldCustomFiles()
+        exporter.outputURL = destUrl
+        exporter.outputFileType = .m4a
+        if needsTrim {
+            exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 28.0, preferredTimescale: 600))
+        } else if durationSec.isFinite && durationSec > 0 {
+            exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: min(28.0, durationSec), preferredTimescale: 600))
+        }
+        exporter.exportAsynchronously { [weak self] in
+            if exporter.status == .completed && fm.fileExists(atPath: destUrl.path) {
+                self?.availableSounds.insert(destName)
+                finish(.success(destName))
+            } else {
+                let err = exporter.error ?? NSError(domain: "SimpleCallRingtone", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not convert audio file."])
+                finish(.failure(err))
+            }
+        }
+    }
+
+    func removeCustomRingtone() {
+        let fm = FileManager.default
+        guard let soundsDir = soundsDirectoryUrl(),
+              let items = try? fm.contentsOfDirectory(at: soundsDir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for item in items where item.lastPathComponent.hasPrefix(Self.customRingtoneBaseName) {
+            try? fm.removeItem(at: item)
+            availableSounds.remove(item.lastPathComponent)
+        }
+    }
+
+    // MARK: - Ringtone Presets (WAV Synthesis)
+
+    private func prepareRingtoneFilesIfNeeded() {
+        guard let soundsDir = soundsDirectoryUrl() else { return }
+        let fm = FileManager.default
+
+        let presets: [(String, () -> Data)] = [
+            ("trrn_ring.wav", { Self.generateClassicRingtoneWav(durationSec: 12.0) }),
+            ("trrn_ring_marimba.wav", { Self.generateMarimbaRingtoneWav(durationSec: 12.0) }),
+            ("trrn_ring_chime.wav", { Self.generateChimeRingtoneWav(durationSec: 12.0) }),
+            ("trrn_ring_pulse.wav", { Self.generatePulseRingtoneWav(durationSec: 12.0) })
+        ]
+
+        for (fileName, builder) in presets {
+            let target = soundsDir.appendingPathComponent(fileName)
+            if !fm.fileExists(atPath: target.path) {
+                try? builder().write(to: target, options: .atomic)
+            }
+            if fm.fileExists(atPath: target.path) {
+                availableSounds.insert(fileName)
+            }
+        }
+    }
+
+    private static func wrapPcmAsWav(pcm: Data, sampleRate: Int) -> Data {
         var header = Data(capacity: 44)
         let byteRate = UInt32(sampleRate * 2)
         let dataSize = UInt32(pcm.count)
@@ -199,22 +290,135 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
     }
 
-    // MARK: - Distinct SMS Chime & Green Bubble Notification Icon
+    /// Classic warm dual-tone telephone ringtone (440Hz + 480Hz, 1.8s ring / 2.2s pause).
+    private static func generateClassicRingtoneWav(durationSec: Double) -> Data {
+        let sampleRate = 16000
+        let totalSamples = Int(Double(sampleRate) * durationSec)
+        let cycleSamples = sampleRate * 4
+        let ringSamples = Int(Double(sampleRate) * 1.8)
+        let fadeSamples = Int(Double(sampleRate) * 0.04)
 
-    private func prepareSmsSoundAndIconsIfNeeded() {
-        let fm = FileManager.default
-        if let libraryDir = fm.urls(for: .libraryDirectory, in: .userDomainMask).first {
-            let soundsDir = libraryDir.appendingPathComponent("Sounds", isDirectory: true)
-            do {
-                try fm.createDirectory(at: soundsDir, withIntermediateDirectories: true)
-                let target = soundsDir.appendingPathComponent(Self.smsSoundFileName)
-                if !fm.fileExists(atPath: target.path) {
-                    let smsWav = Self.generateSmsChimeWav()
-                    try smsWav.write(to: target, options: .atomic)
+        var pcm = Data(capacity: totalSamples * 2)
+        for i in 0..<totalSamples {
+            let pos = i % cycleSamples
+            var sampleVal: Double = 0
+            if pos < ringSamples {
+                let t = Double(i) / Double(sampleRate)
+                let wave = 0.42 * sin(2.0 * .pi * 440.0 * t)
+                    + 0.42 * sin(2.0 * .pi * 480.0 * t)
+                    + 0.08 * sin(2.0 * .pi * 880.0 * t)
+                let shimmer = 0.85 + 0.15 * sin(2.0 * .pi * 16.0 * t)
+                let env: Double
+                if pos < fadeSamples {
+                    env = Double(pos) / Double(fadeSamples)
+                } else if pos > ringSamples - fadeSamples {
+                    env = Double(ringSamples - pos) / Double(fadeSamples)
+                } else {
+                    env = 1.0
                 }
-                smsSoundReady = true
-            } catch {
-                smsSoundReady = false
+                sampleVal = wave * shimmer * env * 0.65
+            }
+            var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+        }
+        return wrapPcmAsWav(pcm: pcm, sampleRate: sampleRate)
+    }
+
+    /// Warm wooden marimba-inspired melody (C5-E5-G5-C6) repeating smoothly.
+    private static func generateMarimbaRingtoneWav(durationSec: Double) -> Data {
+        let sampleRate = 16000
+        let totalSamples = Int(Double(sampleRate) * durationSec)
+        let cycleSec = 2.0
+        let notes: [(start: Double, freq: Double)] = [
+            (0.00, 523.25), (0.16, 659.25), (0.32, 783.99), (0.48, 1046.50),
+            (0.76, 783.99), (0.92, 659.25), (1.08, 523.25), (1.26, 659.25)
+        ]
+
+        var pcm = Data(capacity: totalSamples * 2)
+        for i in 0..<totalSamples {
+            let ct = (Double(i) / Double(sampleRate)).truncatingRemainder(dividingBy: cycleSec)
+            var sampleVal: Double = 0
+            for note in notes where ct >= note.start && ct < note.start + 0.34 {
+                let nt = ct - note.start
+                let env = min(1.0, nt / 0.006) * exp(-nt * 11.5)
+                let wave = 0.78 * sin(2.0 * .pi * note.freq * nt) + 0.22 * sin(2.0 * .pi * note.freq * 3.0 * nt) * exp(-nt * 22.0)
+                sampleVal += wave * env * 0.48
+            }
+            var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+        }
+        return wrapPcmAsWav(pcm: pcm, sampleRate: sampleRate)
+    }
+
+    /// Bright crystalline bell chime sequence (F5-A5-C6).
+    private static func generateChimeRingtoneWav(durationSec: Double) -> Data {
+        let sampleRate = 16000
+        let totalSamples = Int(Double(sampleRate) * durationSec)
+        let cycleSec = 2.4
+        let notes: [(start: Double, freq: Double)] = [
+            (0.00, 698.46), (0.28, 880.00), (0.56, 1046.50),
+            (0.95, 880.00), (1.22, 1046.50)
+        ]
+
+        var pcm = Data(capacity: totalSamples * 2)
+        for i in 0..<totalSamples {
+            let ct = (Double(i) / Double(sampleRate)).truncatingRemainder(dividingBy: cycleSec)
+            var sampleVal: Double = 0
+            for note in notes where ct >= note.start && ct < note.start + 0.85 {
+                let nt = ct - note.start
+                let env = min(1.0, nt / 0.01) * exp(-nt * 5.2)
+                let wave = 0.65 * sin(2.0 * .pi * note.freq * nt)
+                    + 0.25 * sin(2.0 * .pi * note.freq * 2.0 * nt) * exp(-nt * 9.0)
+                    + 0.10 * sin(2.0 * .pi * note.freq * 2.75 * nt) * exp(-nt * 12.0)
+                sampleVal += wave * env * 0.44
+            }
+            var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+        }
+        return wrapPcmAsWav(pcm: pcm, sampleRate: sampleRate)
+    }
+
+    /// Modern gentle double-pulse call tone.
+    private static func generatePulseRingtoneWav(durationSec: Double) -> Data {
+        let sampleRate = 16000
+        let totalSamples = Int(Double(sampleRate) * durationSec)
+        let cycleSec = 2.2
+        let pulses: [(start: Double, dur: Double)] = [(0.00, 0.36), (0.48, 0.36)]
+
+        var pcm = Data(capacity: totalSamples * 2)
+        for i in 0..<totalSamples {
+            let ct = (Double(i) / Double(sampleRate)).truncatingRemainder(dividingBy: cycleSec)
+            var sampleVal: Double = 0
+            for p in pulses where ct >= p.start && ct < p.start + p.dur {
+                let nt = ct - p.start
+                let fade = min(1.0, nt / 0.025) * min(1.0, (p.dur - nt) / 0.05)
+                let wave = 0.55 * sin(2.0 * .pi * 523.25 * nt) + 0.45 * sin(2.0 * .pi * 659.25 * nt)
+                sampleVal += wave * fade * 0.48
+            }
+            var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+        }
+        return wrapPcmAsWav(pcm: pcm, sampleRate: sampleRate)
+    }
+
+    // MARK: - SMS Chime Presets & Notification Icons
+
+    private func prepareSmsSoundsAndIconsIfNeeded() {
+        let fm = FileManager.default
+        if let soundsDir = soundsDirectoryUrl() {
+            let smsPresets: [(String, () -> Data)] = [
+                ("trrn_sms.wav", { Self.generateSmsGlassWav() }),
+                ("trrn_sms_droplet.wav", { Self.generateSmsDropletWav() }),
+                ("trrn_sms_tritone.wav", { Self.generateSmsTriToneWav() })
+            ]
+            for (fileName, builder) in smsPresets {
+                let target = soundsDir.appendingPathComponent(fileName)
+                if !fm.fileExists(atPath: target.path) {
+                    try? builder().write(to: target, options: .atomic)
+                }
+                if fm.fileExists(atPath: target.path) {
+                    availableSounds.insert(fileName)
+                }
             }
         }
 
@@ -232,58 +436,85 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Crisp two-note glass message chime (G5 -> C6) clearly distinct from the phone call ringtone.
-    private static func generateSmsChimeWav() -> Data {
+    /// Crisp two-note glass message chime (G5 -> C6).
+    private static func generateSmsGlassWav() -> Data {
         let sampleRate = 16000
-        let durationSec = 0.52
-        let totalSamples = Int(Double(sampleRate) * durationSec)
+        let totalSamples = Int(Double(sampleRate) * 0.52)
         var pcm = Data(capacity: totalSamples * 2)
 
         for i in 0..<totalSamples {
             let t = Double(i) / Double(sampleRate)
             var sampleVal: Double = 0
-
-            // Note 1: soft bell G5 (784 Hz)
             if t < 0.28 {
                 let env = min(1.0, t / 0.008) * exp(-t * 14.0)
-                let wave = 0.72 * sin(2.0 * .pi * 783.99 * t) + 0.22 * sin(2.0 * .pi * 1567.98 * t)
-                sampleVal += wave * env * 0.42
+                sampleVal += (0.72 * sin(2.0 * .pi * 783.99 * t) + 0.22 * sin(2.0 * .pi * 1567.98 * t)) * env * 0.42
             }
-            // Note 2: brighter glass C6 (1046.5 Hz) starting at 0.11s
             if t >= 0.11 {
                 let nt = t - 0.11
                 let env = min(1.0, nt / 0.008) * exp(-nt * 10.5)
-                let wave = 0.70 * sin(2.0 * .pi * 1046.50 * nt) + 0.25 * sin(2.0 * .pi * 2093.0 * nt)
-                sampleVal += wave * env * 0.48
+                sampleVal += (0.70 * sin(2.0 * .pi * 1046.50 * nt) + 0.25 * sin(2.0 * .pi * 2093.0 * nt)) * env * 0.48
             }
-
-            let clamped = max(-1.0, min(1.0, sampleVal))
-            var int16 = Int16(clamped * 32767.0).littleEndian
+            var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
             withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
         }
+        return wrapPcmAsWav(pcm: pcm, sampleRate: sampleRate)
+    }
 
-        var header = Data(capacity: 44)
-        let byteRate = UInt32(sampleRate * 2)
-        let dataSize = UInt32(pcm.count)
-        let chunkSize = UInt32(36) + dataSize
-        header.append(contentsOf: "RIFF".utf8)
-        appendLE(chunkSize, to: &header)
-        header.append(contentsOf: "WAVE".utf8)
-        header.append(contentsOf: "fmt ".utf8)
-        appendLE(UInt32(16), to: &header)
-        appendLE(UInt16(1), to: &header)
-        appendLE(UInt16(1), to: &header)
-        appendLE(UInt32(sampleRate), to: &header)
-        appendLE(byteRate, to: &header)
-        appendLE(UInt16(2), to: &header)
-        appendLE(UInt16(16), to: &header)
-        header.append(contentsOf: "data".utf8)
-        appendLE(dataSize, to: &header)
+    /// Smooth upward water-droplet pop.
+    private static func generateSmsDropletWav() -> Data {
+        let sampleRate = 16000
+        let durationSec = 0.28
+        let totalSamples = Int(Double(sampleRate) * durationSec)
+        var pcm = Data(capacity: totalSamples * 2)
+        var phase = 0.0
 
-        var wav = Data(capacity: header.count + pcm.count)
-        wav.append(header)
-        wav.append(pcm)
-        return wav
+        for i in 0..<totalSamples {
+            let t = Double(i) / Double(sampleRate)
+            let freq = 420.0 + 760.0 * pow(t / durationSec, 0.72)
+            phase += 2.0 * .pi * freq / Double(sampleRate)
+            let env = min(1.0, t / 0.006) * exp(-t * 11.0)
+            let sampleVal = sin(phase) * env * 0.62
+            var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+        }
+        return wrapPcmAsWav(pcm: pcm, sampleRate: sampleRate)
+    }
+
+    /// Classic three-note ascending ping (E5 -> G#5 -> B5).
+    private static func generateSmsTriToneWav() -> Data {
+        let sampleRate = 16000
+        let totalSamples = Int(Double(sampleRate) * 0.62)
+        let notes: [(start: Double, freq: Double)] = [
+            (0.00, 659.25), (0.12, 830.61), (0.24, 987.77)
+        ]
+        var pcm = Data(capacity: totalSamples * 2)
+
+        for i in 0..<totalSamples {
+            let t = Double(i) / Double(sampleRate)
+            var sampleVal: Double = 0
+            for note in notes where t >= note.start && t < note.start + 0.34 {
+                let nt = t - note.start
+                let env = min(1.0, nt / 0.005) * exp(-nt * 12.5)
+                sampleVal += (0.8 * sin(2.0 * .pi * note.freq * nt) + 0.2 * sin(2.0 * .pi * note.freq * 2.0 * nt)) * env * 0.45
+            }
+            var int16 = Int16(max(-1.0, min(1.0, sampleVal)) * 32767.0).littleEndian
+            withUnsafeBytes(of: &int16) { pcm.append(contentsOf: $0) }
+        }
+        return wrapPcmAsWav(pcm: pcm, sampleRate: sampleRate)
+    }
+
+    private func smsNotificationSound(for preset: SmsTonePreset) -> UNNotificationSound? {
+        switch preset {
+        case .silent:
+            return nil
+        case .systemDefault:
+            return .default
+        case .glass, .droplet, .triTone:
+            if let name = preset.soundFileName, availableSounds.contains(name) || customRingtoneExists(fileName: name) {
+                return UNNotificationSound(named: UNNotificationSoundName(name))
+            }
+            return .default
+        }
     }
 
     private static func renderBubbleThumbnailPng(isOtp: Bool) -> Data? {
@@ -346,26 +577,145 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    func startRingtone() {
+    // MARK: - Playback, Vibrations & Preview
+
+    private func fireVibrationBeat(pattern: IncomingVibratePattern) {
+        DispatchQueue.main.async {
+            switch pattern {
+            case .classic:
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+            case .heartbeat:
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    let impact = UIImpactFeedbackGenerator(style: .heavy)
+                    impact.impactOccurred(intensity: 1.0)
+                }
+            case .rapid:
+                let impact = UIImpactFeedbackGenerator(style: .heavy)
+                impact.prepare()
+                impact.impactOccurred(intensity: 1.0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    impact.impactOccurred(intensity: 0.9)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    impact.impactOccurred(intensity: 1.0)
+                }
+            case .gentle:
+                let impact = UIImpactFeedbackGenerator(style: .medium)
+                impact.impactOccurred(intensity: 0.8)
+            }
+        }
+    }
+
+    private func scheduleVibration(pattern: IncomingVibratePattern) {
+        vibrateTimer?.invalidate()
+        fireVibrationBeat(pattern: pattern)
+        vibrateTimer = Timer.scheduledTimer(withTimeInterval: pattern.intervalSec, repeats: true) { [weak self] _ in
+            self?.fireVibrationBeat(pattern: pattern)
+        }
+    }
+
+    func startIncomingVibrateOnly(pattern: IncomingVibratePattern) {
+        vibrateTimer?.invalidate()
+        scheduleVibration(pattern: pattern)
+    }
+
+    func startRingtone(
+        vibrate: Bool = true,
+        ringtonePreset: RingtonePreset = .classic,
+        customFileName: String? = nil,
+        vibratePattern: IncomingVibratePattern = .classic
+    ) {
         stopRingtone()
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
         try? session.setActive(true)
 
-        let wav = ringtoneWavData ?? Self.generateClassicRingtoneWav(durationSec: 4.0)
-        ringtoneWavData = wav
-        if let player = try? AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue) {
+        let chosenName = soundFileNameForCallKit(preset: ringtonePreset, customFileName: customFileName) ?? "trrn_ring.wav"
+        if let url = soundUrl(for: chosenName), FileManager.default.fileExists(atPath: url.path),
+           let player = try? AVAudioPlayer(contentsOf: url) {
             player.numberOfLoops = -1
             player.volume = 1.0
             player.prepareToPlay()
             player.play()
             ringPlayer = player
+        } else {
+            let wav = Self.generateClassicRingtoneWav(durationSec: 4.0)
+            if let player = try? AVAudioPlayer(data: wav, fileTypeHint: AVFileType.wav.rawValue) {
+                player.numberOfLoops = -1
+                player.volume = 1.0
+                player.prepareToPlay()
+                player.play()
+                ringPlayer = player
+            }
         }
 
-        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-        vibrateTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
-            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        if vibrate {
+            scheduleVibration(pattern: vibratePattern)
         }
+    }
+
+    func previewRingtone(
+        preset: RingtonePreset,
+        customFileName: String?,
+        onFinished: (() -> Void)? = nil
+    ) {
+        stopPreview()
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
+        try? session.setActive(true)
+
+        onPreviewFinished = onFinished
+        let targetName = soundFileNameForCallKit(preset: preset, customFileName: customFileName) ?? "trrn_ring.wav"
+        if let url = soundUrl(for: targetName), FileManager.default.fileExists(atPath: url.path),
+           let player = try? AVAudioPlayer(contentsOf: url) {
+            player.delegate = self
+            player.numberOfLoops = 0
+            player.volume = 0.9
+            player.prepareToPlay()
+            player.play()
+            previewPlayer = player
+        } else {
+            AudioServicesPlaySystemSound(1005)
+            onPreviewFinished?()
+            onPreviewFinished = nil
+        }
+    }
+
+    func stopPreview() {
+        previewPlayer?.stop()
+        previewPlayer = nil
+        onPreviewFinished?()
+        onPreviewFinished = nil
+    }
+
+    func previewSmsTone(preset: SmsTonePreset) {
+        guard preset != .silent else { return }
+        stopPreview()
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.duckOthers])
+        try? session.setActive(true)
+
+        if preset == .systemDefault {
+            AudioServicesPlaySystemSound(1007)
+            return
+        }
+        if let name = preset.soundFileName, let url = soundUrl(for: name),
+           FileManager.default.fileExists(atPath: url.path),
+           let player = try? AVAudioPlayer(contentsOf: url) {
+            player.delegate = self
+            player.numberOfLoops = 0
+            player.volume = 0.9
+            player.prepareToPlay()
+            player.play()
+            previewPlayer = player
+        } else {
+            AudioServicesPlaySystemSound(1007)
+        }
+    }
+
+    func previewVibratePattern(_ pattern: IncomingVibratePattern) {
+        fireVibrationBeat(pattern: pattern)
     }
 
     func stopRingtone() {
@@ -373,17 +723,33 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         ringPlayer = nil
         vibrateTimer?.invalidate()
         vibrateTimer = nil
+        stopPreview()
+    }
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        if player === previewPlayer {
+            previewPlayer = nil
+            DispatchQueue.main.async { [weak self] in
+                self?.onPreviewFinished?()
+                self?.onPreviewFinished = nil
+            }
+        }
     }
 
     // MARK: - Distinct Call & Message Notifications
 
-    func notifyIncomingCall(caller: String, simLabel: String) {
+    func notifyIncomingCall(
+        caller: String,
+        simLabel: String,
+        ringtonePreset: RingtonePreset = .classic,
+        customFileName: String? = nil
+    ) {
         let content = UNMutableNotificationContent()
         content.title = caller
         content.subtitle = "Incoming Call · \(simLabel)"
         content.body = "Tap Accept to answer or Decline to reject."
-        if notificationRingtoneReady {
-            content.sound = UNNotificationSound(named: UNNotificationSoundName(Self.ringtoneFileName))
+        if let name = soundFileNameForCallKit(preset: ringtonePreset, customFileName: customFileName) {
+            content.sound = UNNotificationSound(named: UNNotificationSoundName(name))
         } else {
             content.sound = .default
         }
@@ -417,7 +783,15 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().add(req)
     }
 
-    func notifySms(senderDisplay: String, senderAddress: String, body: String, simSlot: Int, badgeCount: Int = 0, otp: DetectedOtp? = nil) {
+    func notifySms(
+        senderDisplay: String,
+        senderAddress: String,
+        body: String,
+        simSlot: Int,
+        badgeCount: Int = 0,
+        otp: DetectedOtp? = nil,
+        smsTonePreset: SmsTonePreset = .glass
+    ) {
         let content = UNMutableNotificationContent()
         if let otp {
             content.title = "\(otp.brand) Code: \(otp.code)"
@@ -429,11 +803,7 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
             content.categoryIdentifier = Self.smsMessageCategory
         }
         content.body = body
-        if smsSoundReady {
-            content.sound = UNNotificationSound(named: UNNotificationSoundName(Self.smsSoundFileName))
-        } else {
-            content.sound = .default
-        }
+        content.sound = smsNotificationSound(for: smsTonePreset)
         if let attachment = makeSmsAttachment(isOtp: otp != nil) {
             content.attachments = [attachment]
         }
@@ -479,15 +849,16 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().add(req)
     }
 
-    func notifyMissedSmsSummary(count: Int, latestSender: String, badgeCount: Int) {
+    func notifyMissedSmsSummary(
+        count: Int,
+        latestSender: String,
+        badgeCount: Int,
+        smsTonePreset: SmsTonePreset = .glass
+    ) {
         let content = UNMutableNotificationContent()
         content.title = "\(count) Unread Messages"
         content.body = "Latest from \(latestSender) and more arrived while disconnected."
-        if smsSoundReady {
-            content.sound = UNNotificationSound(named: UNNotificationSoundName(Self.smsSoundFileName))
-        } else {
-            content.sound = .default
-        }
+        content.sound = smsNotificationSound(for: smsTonePreset)
         content.badge = NSNumber(value: max(1, badgeCount))
         content.threadIdentifier = "messages-summary"
         content.interruptionLevel = .timeSensitive

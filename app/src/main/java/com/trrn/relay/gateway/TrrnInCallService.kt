@@ -94,10 +94,33 @@ object TelecomStateRegistry {
         runOnMain {
             runCatching {
                 val svc = activeService ?: return@runCatching
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val endpoints = lastAvailableEndpoints
+                    val wired = endpoints.firstOrNull { it.endpointType == android.telecom.CallEndpoint.TYPE_WIRED_HEADSET }
+                    if (wired != null) {
+                        svc.requestCallEndpointChange(wired, svc.mainExecutor, object : android.os.OutcomeReceiver<Void, android.telecom.CallEndpointException> {
+                            override fun onResult(result: Void) {}
+                            override fun onError(error: android.telecom.CallEndpointException) {}
+                        })
+                    }
+                }
                 val mask = svc.callAudioState?.supportedRouteMask ?: lastSupportedRouteMask
                 if ((mask and android.telecom.CallAudioState.ROUTE_WIRED_HEADSET) != 0) {
                     svc.setAudioRoute(android.telecom.CallAudioState.ROUTE_WIRED_HEADSET)
                 }
+            }
+        }
+    }
+
+    @Volatile
+    private var lastAvailableEndpoints: List<android.telecom.CallEndpoint> = emptyList()
+
+    fun onAvailableEndpointsChanged(endpoints: List<android.telecom.CallEndpoint>) {
+        lastAvailableEndpoints = endpoints
+        if (isActorConnected) {
+            val s = _callState.value
+            if (s == CallState.DIALING || s == CallState.RINGING || s == CallState.ACTIVE) {
+                setWiredHeadsetRoute()
             }
         }
     }
@@ -406,5 +429,10 @@ class TrrnInCallService : InCallService() {
     override fun onCallAudioStateChanged(audioState: android.telecom.CallAudioState?) {
         super.onCallAudioStateChanged(audioState)
         TelecomStateRegistry.onAudioStateUpdated(audioState)
+    }
+
+    override fun onAvailableCallEndpointsChanged(availableEndpoints: List<android.telecom.CallEndpoint>) {
+        super.onAvailableCallEndpointsChanged(availableEndpoints)
+        TelecomStateRegistry.onAvailableEndpointsChanged(availableEndpoints)
     }
 }

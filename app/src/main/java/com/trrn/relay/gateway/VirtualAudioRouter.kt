@@ -179,8 +179,9 @@ class VirtualAudioRouter(
         )
         activeRescanJob?.cancel()
         activeRescanJob = scope.launch(Dispatchers.IO) {
-            delay(350L)
-            if (engaged.get()) {
+            for (waitMs in longArrayOf(100L, 200L, 300L, 600L)) {
+                delay(waitMs)
+                if (!engaged.get()) break
                 audioManager?.let {
                     applyFrameworkSilence(
                         it,
@@ -190,11 +191,6 @@ class VirtualAudioRouter(
                         currentMuteAndroidMic
                     )
                 }
-                mixerScanPending.set(true)
-                rescanMixerSync(silenceIncomingRing = false)
-            }
-            delay(900L)
-            if (engaged.get()) {
                 mixerScanPending.set(true)
                 rescanMixerSync(silenceIncomingRing = false)
             }
@@ -318,7 +314,7 @@ class VirtualAudioRouter(
         watchdogJob = scope.launch(Dispatchers.IO) {
             var ticks = 0
             while (isActive && engaged.get()) {
-                delay(350L)
+                delay(250L)
                 if (!engaged.get() || !muteHardware) break
                 val am = audioManager ?: break
                 var volumeJumped = false
@@ -361,8 +357,8 @@ class VirtualAudioRouter(
                     )
                 }
                 ticks++
-                // Re-assert root volumes + discovered hardware mixer mutes every ~1.05s or immediately on bounce
-                if (volumeJumped || mixerScanPending.get() || ticks % 3 == 0) {
+                // Re-assert root volumes + discovered hardware mixer mutes every ~500ms or immediately on bounce
+                if (volumeJumped || mixerScanPending.get() || ticks % 2 == 0) {
                     if (mixerScanPending.compareAndSet(true, false)) {
                         rescanMixerSync(currentSilenceIncomingRing)
                     } else {
@@ -448,6 +444,10 @@ class VirtualAudioRouter(
                     runCatching { am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0) }
                     runCatching { am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, it, 0) }
                     restoreStreamDeviceVolume(AudioManager.STREAM_NOTIFICATION, it)
+                }
+                runCatching {
+                    val curMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    restoreStreamDeviceVolume(AudioManager.STREAM_MUSIC, curMusic)
                 }
                 runCatching { am.isMicrophoneMute = savedMute ?: false }
                 @Suppress("DEPRECATION")
@@ -739,7 +739,7 @@ class VirtualAudioRouter(
                 val outTotal = activeMixerOutputKeys.size
                 val micTotal = activeMixerMicKeys.size
                 val toolName = tool.substringAfterLast('/')
-                onDiagnostic("Mixer check ($toolName, cards=${cards.joinToString(",")}) — $outTotal spk / $micTotal mic locked silent.")
+                onDiagnostic("Mixer check ($toolName, hw=${Build.MODEL}/${Build.HARDWARE}, cards=${cards.joinToString(",")}) — $outTotal spk / $micTotal mic locked silent.")
                 if ((outTotal == 0 || micTotal == 0) && candidateHints.isNotEmpty()) {
                     onDiagnostic("Unmatched mixer hints: ${candidateHints.take(12).joinToString(", ")}")
                 }
@@ -1099,8 +1099,12 @@ class VirtualAudioRouter(
             "l_speaker", "r_speaker", "top_spk", "bot_spk", "sub_spk", "main_spk", "vol_spk",
             "smartpa", "smart_pa", "pa enable", "pa_enable", "pa switch", "pa_switch",
             "pa_en", "pa_mute", "pa mute", "pa_gain", "pa_vol", "pa_boost", "pa_l", "pa_r",
-            "tfa", "aw88", "aw87", "fs16", "fs18", "sia81", "cs35l", "cs40l", "max98",
-            "tas25", "rt55", "nau88", "es92", "mt635", "mt636", "wsa_rx", "wsa rx", "wsa_pa",
+            "classd", "tfa", "aw88", "aw87", "fs16", "fs18", "sia81", "cs35l", "cs40l", "max98",
+            "tas25", "tas27", "rt55", "nau88", "es92", "mt635", "mt636", "wsa_rx", "wsa rx", "wsa_pa",
+            "aw_dev", "aw_pa", "aw_spk", "aw882", "aw883", "awinic", "audio_amp_l", "audio_amp_r",
+            "speaker_amp", "voice_amp", "ext_speaker_amp", "audio_speaker_pga", "speaker_pga",
+            "receiver_pga", "handset_pga", "mtk_spk", "adda_dl_gain", "hpl_pga", "hpr_pga",
+            "headset_pgal", "headset_pgar", "lol_pga", "dl1_vol", "dl2_vol",
             "spkout", "audio_amp", "audio_speaker", "audio_earpiece", "amp_switch", "amp switch",
             "amp_en", "amp_gain", "amp gain", "headset_speaker_amp",
             "hphl", "hphr", "hph ", "hph_", "headphone", "headset volume", "headset_pga",
@@ -1109,12 +1113,13 @@ class VirtualAudioRouter(
         )
         if (exactOrPrefix.any { n.contains(it) }) return true
         if (Regex("""\brcv\b""").containsMatchIn(n)) return true
+        if (Regex("""\b(?:spk|ear|rcv)\d*[_\s](?:vol|volume|gain|mute|switch|en|pa|amp)\b""").containsMatchIn(n)) return true
 
         // Qualcomm / Bolero / WCD codec RX Digital Volume controls (strictly post-AFE hardware codec gain)
         if (Regex("""^(?:rx_macro\s+|rx_|wcd_|bolero_)?rx\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
-        if (Regex("""^wsa_rx\d+\s+digital\s+volume$""").matches(n)) return true
+        if (Regex("""^wsa_rx\d+\s+(?:digital\s+volume|switch)$""").matches(n)) return true
         if (Regex("""^(?:rx_macro\s+)?rx\s*int\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
-        if (Regex("""^cdc_rx\d+\s+digital\s+volume$""").matches(n)) return true
+        if (Regex("""^cdc_rx\d+\s+(?:digital\s+volume|switch)$""").matches(n)) return true
 
         return false
     }
@@ -1134,7 +1139,7 @@ class VirtualAudioRouter(
             "mmode", "slim", "mi2s", "tdm", "i2s", "pcm", "bgs", "speech_", "md_", "dsp",
             "multimedia", "loopback", "voip", "mux", "mixer", "routing", "record", "capture",
             "vi_", "iv_", "anc", "ecns", "sidetone", "comp", "spkr", "speaker", "earpiece",
-            "ear_", "hph", "wsa"
+            "ear_", "hph", "wsa", "micsource", "_src"
         )
         if (blockedMicTokens.any { n.contains(it) }) return false
         if (Regex("""\bear\b""").containsMatchIn(n)) return false
@@ -1142,18 +1147,26 @@ class VirtualAudioRouter(
         val micAllow = listOf(
             "dmic", "amic", "micbias", "mic_bias", "mic pga", "mic_pga", "audio_mic_pga",
             "pga_mic", "mic switch", "mic_switch", "mic mute", "mic_mute", "mic volume",
-            "mic_vol", "mic gain", "mic_gain", "main mic", "sub mic", "rear mic", "back mic",
-            "handset mic", "headset mic", "builtin mic", "int_mic", "ext_mic", "in_mic",
-            "adc_gain", "adc volume", "ul_pga", "ul1_gain", "ul2_gain", "tx_adc"
+            "mic_vol", "mic gain", "mic_gain", "main mic", "main_mic", "sub mic", "sub_mic",
+            "rear mic", "rear_mic", "back mic", "back_mic", "pri_mic", "sec_mic", "tert_mic",
+            "quat_mic", "handset mic", "headset mic", "headset_mic", "builtin mic", "builtin_mic",
+            "int_mic", "ext_mic", "in_mic", "adc_gain", "adc volume", "adc_vol", "adc_mute",
+            "audio_preamp", "audio_adc_", "adc_l_gain", "adc_r_gain", "mtk_mic", "adda_ul_gain",
+            "ul_vol", "pga1_", "pga2_", "pga3_", "pga4_", "audio_pga1", "audio_pga2", "mt_mic",
+            "ul_pga", "ul_gain", "ul1_gain", "ul2_gain", "tx_adc", "in1l", "in1r", "in2l", "in2r",
+            "mbhc_btn", "mbhc bias"
         )
         if (micAllow.any { n.contains(it) }) return true
 
-        // Codec TX/DEC/ADC per-channel volume & switches (strictly physical mic front-end)
-        if (Regex("""^(?:tx_|wcd_|bolero_)?tx\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
-        if (Regex("""^(?:tx_)?dec\d+\s+volume$""").matches(n)) return true
-        if (Regex("""^adc\d+\s+(?:volume|gain|switch)$""").matches(n)) return true
-        if (Regex("""^adc\d+\s+ch\d+\s+(?:volume|gain|switch)$""").matches(n)) return true
-        if (Regex("""^tx_dec\d+\s+(?:volume|switch)$""").matches(n)) return true
+        // Codec TX/DEC/ADC/MIC per-channel volume & switches (strictly physical mic front-end)
+        if (Regex("""^(?:tx_macro\s+|tx_|wcd_|bolero_)?tx\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
+        if (Regex("""^(?:va_|tx_)?dec\d+\s+(?:volume|switch|mute)$""").matches(n)) return true
+        if (Regex("""^(?:va_)?dmic\d*(?:\s+(?:volume|gain|switch|mute))?$""").matches(n)) return true
+        if (Regex("""^amic\d*(?:[_\s]+(?:volume|gain|switch|mute))?$""").matches(n)) return true
+        if (Regex("""^mic\d+[_\s]+(?:volume|vol|gain|switch|mute)$""").matches(n)) return true
+        if (Regex("""^adc\d+[_\s]+(?:volume|vol|gain|switch|mute)$""").matches(n)) return true
+        if (Regex("""^adc\d+\s+ch\d+\s+(?:volume|gain|switch|mute)$""").matches(n)) return true
+        if (Regex("""^tx_dec\d+\s+(?:volume|switch|mute)$""").matches(n)) return true
 
         return false
     }
@@ -1278,6 +1291,9 @@ class VirtualAudioRouter(
             for (device in VOICE_OUTPUT_DEVICES) {
                 runCatching { method.invoke(null, AudioManager.STREAM_VOICE_CALL, 0, device) }
                 runCatching { method.invoke(null, AudioManager.STREAM_DTMF, 0, device) }
+                // Also hard-zero STREAM_MUSIC on physical speakers/earpiece so USAGE_MEDIA uplink
+                // or early media can NEVER leak out of Android hardware (TELEPHONY_TX is boosted below).
+                runCatching { method.invoke(null, AudioManager.STREAM_MUSIC, 0, device) }
                 if (includeRing) {
                     runCatching { method.invoke(null, AudioManager.STREAM_RING, 0, device) }
                     runCatching { method.invoke(null, AudioManager.STREAM_NOTIFICATION, 0, device) }

@@ -284,7 +284,7 @@ object ActualChecklistHelper {
     fun allowBackgroundViaRootOrSettings(context: Context): Boolean {
         val pkg = context.packageName
         val rootDone = if (RootShell.hasRoot()) {
-            val cmd = "dumpsys deviceidle whitelist +$pkg && appops set $pkg RUN_IN_BACKGROUND allow && appops set $pkg RUN_ANY_IN_BACKGROUND allow"
+            val cmd = "dumpsys deviceidle whitelist +$pkg && appops set $pkg RUN_IN_BACKGROUND allow && appops set $pkg RUN_ANY_IN_BACKGROUND allow; cmd appops set $pkg AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore >/dev/null 2>&1 || true; cmd appops set $pkg SCHEDULE_EXACT_ALARM allow >/dev/null 2>&1 || true; cmd appops set $pkg USE_FULL_SCREEN_INTENT allow >/dev/null 2>&1 || true; settings put global setting.duraspeed.enabled 0 >/dev/null 2>&1 || true"
             RootShell.exec(cmd).ok
         } else {
             false
@@ -311,10 +311,10 @@ object ActualChecklistHelper {
         val prop = """
             id=trrn_relay_gateway
             name=Simple Call System Power Module
-            version=v1.8.6
-            versionCode=19
+            version=v2.0.3
+            versionCode=29
             author=Simple Call
-            description=Magisk/KernelSU/APatch priv-app module granting call audio capture/routing, virtual 3.5mm routing, auto-start on boot, and easy in-place APK updates.
+            description=Magisk/KernelSU/APatch priv-app module granting call audio capture/routing, virtual 3.5mm routing, auto-start on boot, lock-screen Wi-Fi keep-alive, and easy in-place APK updates.
         """.trimIndent()
         val privXml = """
             <?xml version="1.0" encoding="utf-8"?>
@@ -337,6 +337,8 @@ object ActualChecklistHelper {
             while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done
             sleep 6
             dumpsys deviceidle whitelist +"${'$'}PKG" >/dev/null 2>&1 || true
+            am set-standby-bucket "${'$'}PKG" active >/dev/null 2>&1 || true
+            cmd appops set "${'$'}PKG" START_FOREGROUND allow >/dev/null 2>&1 || true
             cmd appops set "${'$'}PKG" RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
             cmd appops set "${'$'}PKG" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
             cmd appops set "${'$'}PKG" WAKE_LOCK allow >/dev/null 2>&1 || true
@@ -344,7 +346,14 @@ object ActualChecklistHelper {
             cmd appops set "${'$'}PKG" CALL_PHONE allow >/dev/null 2>&1 || true
             cmd appops set "${'$'}PKG" SEND_SMS allow >/dev/null 2>&1 || true
             cmd appops set "${'$'}PKG" RECEIVE_SMS allow >/dev/null 2>&1 || true
-            for PERM in android.permission.RECORD_AUDIO android.permission.READ_PHONE_STATE android.permission.CALL_PHONE android.permission.ANSWER_PHONE_CALLS android.permission.READ_CALL_LOG android.permission.RECEIVE_SMS android.permission.READ_SMS android.permission.SEND_SMS android.permission.READ_CONTACTS android.permission.POST_NOTIFICATIONS android.permission.ACCESS_COARSE_LOCATION android.permission.ACCESS_FINE_LOCATION android.permission.NEARBY_WIFI_DEVICES; do
+            cmd appops set "${'$'}PKG" WRITE_SETTINGS allow >/dev/null 2>&1 || true
+            cmd appops set "${'$'}PKG" AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore >/dev/null 2>&1 || true
+            cmd appops set "${'$'}PKG" SCHEDULE_EXACT_ALARM allow >/dev/null 2>&1 || true
+            cmd appops set "${'$'}PKG" USE_FULL_SCREEN_INTENT allow >/dev/null 2>&1 || true
+            settings put global setting.duraspeed.enabled 0 >/dev/null 2>&1 || true
+            settings put global wifi_sleep_policy 2 >/dev/null 2>&1 || true
+            if command -v iw >/dev/null 2>&1; then iw dev wlan0 set power_save off >/dev/null 2>&1 || true; fi
+            for PERM in android.permission.RECORD_AUDIO android.permission.MODIFY_AUDIO_SETTINGS android.permission.MODIFY_AUDIO_ROUTING android.permission.CAPTURE_AUDIO_OUTPUT android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT android.permission.CONTROL_INCALL_EXPERIENCE android.permission.WRITE_SECURE_SETTINGS android.permission.READ_PHONE_STATE android.permission.CALL_PHONE android.permission.ANSWER_PHONE_CALLS android.permission.READ_CALL_LOG android.permission.RECEIVE_SMS android.permission.READ_SMS android.permission.SEND_SMS android.permission.READ_CONTACTS android.permission.POST_NOTIFICATIONS android.permission.ACCESS_COARSE_LOCATION android.permission.ACCESS_FINE_LOCATION android.permission.NEARBY_WIFI_DEVICES; do
               pm grant "${'$'}PKG" "${'$'}PERM" >/dev/null 2>&1 || true
             done
             am start-foreground-service -n "${'$'}PKG/.gateway.GatewayForegroundService" >/dev/null 2>&1 || am startservice -n "${'$'}PKG/.gateway.GatewayForegroundService" >/dev/null 2>&1 || true
@@ -369,7 +378,7 @@ EOF
 
         val res = RootShell.exec(script, timeoutMs = 20_000L)
         return if (res.ok) {
-            true to "System Power Module v1.8.6 installed! Reboot once to activate."
+            true to "System Power Module v2.0.3 installed! Reboot once to activate."
         } else {
             false to "Could not install module: ${res.output.ifBlank { "Root permission denied" }}"
         }
