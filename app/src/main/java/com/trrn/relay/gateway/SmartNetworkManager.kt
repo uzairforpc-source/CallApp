@@ -235,8 +235,14 @@ class SmartNetworkManager(
                     continue
                 }
 
+                // Never disturb Wi-Fi or start Hotspot during an active phone call
+                if (isInActiveCall()) {
+                    delay(6_000L)
+                    continue
+                }
+
                 // iPhone not found on same Wi-Fi (or no Wi-Fi) — turn Hotspot ON automatically
-                if (now - lastHotspotSwitchMs > 20_000L) {
+                if (now - lastHotspotSwitchMs > 20_000L && !isActorConnected()) {
                     val hsSsid = prefs.getHotspotSsid()
                     val hsPass = prefs.getHotspotPassword()
                     val reason = if (!currentSsid.isNullOrBlank()) {
@@ -383,7 +389,7 @@ class SmartNetworkManager(
         }
 
         // Some Android devices without STA+AP concurrency reject SoftAP while Wi-Fi STA is connected.
-        if (allowWifiFallbackOff) {
+        if (allowWifiFallbackOff && !isActorConnected() && !isInActiveCall()) {
             onLog("Retrying Hotspot after briefly pausing Wi-Fi...")
             runSu("cmd wifi set-wifi-enabled disabled 2>/dev/null || svc wifi disable 2>/dev/null")
             Thread.sleep(900L)
@@ -423,7 +429,7 @@ class SmartNetworkManager(
 
     companion object {
         private const val NO_WIFI_HOTSPOT_DELAY_MS = 15_000L
-        private const val ON_WIFI_HOTSPOT_DELAY_MS = 25_000L
+        private const val ON_WIFI_HOTSPOT_DELAY_MS = 60_000L
         private const val HOTSPOT_IDLE_TIMEOUT_MS = 5 * 60_000L
         private const val HOTSPOT_COOLDOWN_MS = 10 * 60_000L
     }

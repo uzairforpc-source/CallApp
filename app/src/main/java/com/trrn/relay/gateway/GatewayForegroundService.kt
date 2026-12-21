@@ -471,10 +471,15 @@ class GatewayForegroundService : Service() {
         smsObserver = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean) {
                 if (authenticatedClients.isEmpty()) return
+                val live = TelecomStateRegistry.callState.value
+                if (live == CallState.DIALING || live == CallState.RINGING || live == CallState.ACTIVE) return
                 smsSyncJob?.cancel()
                 smsSyncJob = serviceScope.launch {
-                    delay(700)
-                    val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
+                    delay(2000)
+                    if (authenticatedClients.isEmpty()) return@launch
+                    val stillLive = TelecomStateRegistry.callState.value
+                    if (stillLive == CallState.DIALING || stillLive == CallState.RINGING || stillLive == CallState.ACTIVE) return@launch
+                    val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService).takeLast(120)
                     broadcastSignaling(SignalingEnvelope(type = "SMS_HISTORY", messages = history))
                 }
             }
@@ -526,13 +531,13 @@ class GatewayForegroundService : Service() {
             override fun onLost(network: Network) {
                 smartNetworkManager?.onNetworkChanged()
                 if (authenticatedClients.isEmpty()) return
-                // Probe sockets right away when a network drops so dead connections restore the real dialer fast
+                // Probe open sockets gently on Wi-Fi loss instead of tearing down healthy links
                 val dead = mutableListOf<WebSocket>()
                 authenticatedClients.keys.forEach { ws ->
                     if (!ws.isOpen) {
                         dead.add(ws)
                     } else {
-                        runCatching { ws.sendPing() }.onFailure { dead.add(ws) }
+                        runCatching { ws.sendPing() }
                     }
                 }
                 if (dead.isNotEmpty()) {
@@ -549,8 +554,9 @@ class GatewayForegroundService : Service() {
             }
         }
         networkCallback = callback
+        // Track Wi-Fi specifically so cellular fluctuations or local-only hotspots never trigger false disconnects
         val req = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .build()
         runCatching { cm.registerNetworkCallback(req, callback) }
     }
@@ -602,7 +608,7 @@ class GatewayForegroundService : Service() {
         val server = TrrnWebSocketServer(InetSocketAddress(TrrnConstants.WS_PORT))
         server.isReuseAddr = true
         server.isTcpNoDelay = true
-        server.connectionLostTimeout = 12
+        server.connectionLostTimeout = 30
         server.start()
         wsServer = server
         startClientWatchdog()
@@ -612,15 +618,33 @@ class GatewayForegroundService : Service() {
         clientWatchdogJob?.cancel()
         clientWatchdogJob = serviceScope.launch {
             while (isActive) {
-                delay(2000L)
+                delay(3000L)
                 val now = System.currentTimeMillis()
                 if (authenticatedClients.isNotEmpty()) {
                     val liveCall = TelecomStateRegistry.callState.value
                     val inLiveCall = liveCall == CallState.DIALING || liveCall == CallState.RINGING || liveCall == CallState.ACTIVE
-                    val maxIdleMs = if (inLiveCall) 10_000L else 18_000L
-                    val stale = authenticatedClients.keys.filter { ws ->
+                    val probeIdleMs = 10_000L
+                    val maxIdleMs = if (inLiveCall) 28_000L else 45_000L
+                    val stale = mutableListOf<WebSocket>()
+                    authenticatedClients.keys.forEach { ws ->
                         val last = clientLastSeenMs[ws] ?: 0L
-                        !ws.isOpen || (now - last > maxIdleMs)
+                        val idleFor = now - last
+                        if (!ws.isOpen || idleFor > maxIdleMs) {
+                            stale.add(ws)
+                        } else if (idleFor > probeIdleMs) {
+                            // Actively ping quiet sockets before ever considering them disconnected
+                            runCatching { ws.sendPing() }
+                            safeSend(
+                                ws,
+                                TrrnJson.encode(
+                                    SignalingEnvelope(
+                                        type = "HEARTBEAT",
+                                        deviceId = _state.value.deviceId,
+                                        timestamp = now
+                                    )
+                                )
+                            )
+                        }
                     }
                     stale.forEach { deadWs ->
                         appendLog("Client connection timed out — closing stale socket.")
@@ -704,9 +728,9 @@ class GatewayForegroundService : Service() {
             restoreNormalAudioMode()
             syncDefaultDialerImmediate("incoming call while disconnected")
         } else if (inActiveTalk) {
-            appendLog("Phone app lost mid-call — ending call in 2s unless Phone reconnects...")
+            appendLog("Phone app lost mid-call — ending call in 4.5s unless Phone reconnects...")
             disconnectCleanupJob = serviceScope.launch {
-                delay(2200L)
+                delay(4500L)
                 if (!hasCallClientConnected()) {
                     val stillLive = TelecomStateRegistry.callState.value
                     if (stillLive == CallState.DIALING || stillLive == CallState.RINGING || stillLive == CallState.ACTIVE) {
@@ -810,7 +834,8 @@ class GatewayForegroundService : Service() {
             enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
             silenceIncomingRing = silenceIncomingRing,
             keepUplinkUnmuted = true,
-            muteAndroidMic = prefs.isMuteAndroidMicDuringRelay()
+            muteAndroidMic = prefs.isMuteAndroidMicDuringRelay(),
+            uplinkUsesVoiceStream = audioBridge.isUplinkUsingVoiceStream()
         )
         _state.value = _state.value.copy(
             virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
@@ -946,7 +971,8 @@ class GatewayForegroundService : Service() {
                         muteHardware = prefs.isMuteActualHardwareDuringCall(),
                         enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
                         keepUplinkUnmuted = true,
-                        muteAndroidMic = prefs.isMuteAndroidMicDuringRelay()
+                        muteAndroidMic = prefs.isMuteAndroidMicDuringRelay(),
+                        uplinkUsesVoiceStream = audioBridge.isUplinkUsingVoiceStream()
                     )
                     _state.value = _state.value.copy(
                         virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
@@ -987,9 +1013,12 @@ class GatewayForegroundService : Service() {
                             simSlot = _state.value.activeSimSlot
                         )
                     )
-                    delay(600)
-                    val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
-                    broadcastSignaling(SignalingEnvelope(type = "SMS_HISTORY", messages = history))
+                    val live = TelecomStateRegistry.callState.value
+                    if (live != CallState.DIALING && live != CallState.RINGING && live != CallState.ACTIVE) {
+                        delay(1200)
+                        val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService).takeLast(120)
+                        broadcastSignaling(SignalingEnvelope(type = "SMS_HISTORY", messages = history))
+                    }
                 }
             }
         }
@@ -1555,15 +1584,20 @@ class GatewayForegroundService : Service() {
                         clientSyncJobs.remove(conn)?.cancel()
                         clientSyncJobs[conn] = serviceScope.launch {
                             // Let AUTH_OK + HOST_STATUS flush instantly before pushing initial data in small steps
-                            delay(100L)
+                            delay(200L)
                             if (!conn.isOpen || !authenticatedClients.containsKey(conn)) return@launch
+                            // Never choke a live call's reconnect socket with large call log / SMS payloads
+                            val liveNow = TelecomStateRegistry.callState.value
+                            if (liveNow == CallState.DIALING || liveNow == CallState.RINGING || liveNow == CallState.ACTIVE) {
+                                return@launch
+                            }
                             if (!isMessagesOnly) {
                                 val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
                                 safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs)))
-                                delay(60L)
+                                delay(120L)
                             }
                             if (!conn.isOpen || !authenticatedClients.containsKey(conn)) return@launch
-                            val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
+                            val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService).takeLast(400)
                             safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
                         }
                     } else {

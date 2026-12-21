@@ -21,10 +21,14 @@ cmd appops set "$PKG" RECORD_AUDIO allow >/dev/null 2>&1 || true
 cmd appops set "$PKG" CALL_PHONE allow >/dev/null 2>&1 || true
 cmd appops set "$PKG" SEND_SMS allow >/dev/null 2>&1 || true
 cmd appops set "$PKG" RECEIVE_SMS allow >/dev/null 2>&1 || true
+cmd appops set "$PKG" WRITE_SETTINGS allow >/dev/null 2>&1 || true
 
-# Grant required runtime permissions (no Bluetooth needed)
+# Grant required runtime & privileged audio permissions (best-effort)
 for PERM in \
   android.permission.RECORD_AUDIO \
+  android.permission.MODIFY_AUDIO_SETTINGS \
+  android.permission.MODIFY_AUDIO_ROUTING \
+  android.permission.CAPTURE_AUDIO_OUTPUT \
   android.permission.READ_PHONE_STATE \
   android.permission.CALL_PHONE \
   android.permission.ANSWER_PHONE_CALLS \

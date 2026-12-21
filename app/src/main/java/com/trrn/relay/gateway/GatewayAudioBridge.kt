@@ -53,6 +53,7 @@ class GatewayAudioBridge(
     private var audioRecord: AudioRecord? = null
     @Volatile private var audioTrack: AudioTrack? = null
     @Volatile private var incallMusicEnabledSet: Boolean = false
+    @Volatile private var uplinkUsesVoiceStream: Boolean = false
     private val uplinkQueue = ArrayBlockingQueue<ByteArray>(10) // Max ~200ms jitter cap
     private val txFrameCount = AtomicLong(0)
     private val rxFrameCount = AtomicLong(0)
@@ -185,6 +186,7 @@ class GatewayAudioBridge(
                     continue
                 }
                 val musicVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
+                uplinkUsesVoiceStream = (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 onDiagnostic("Uplink AudioTrack ready: $usageLabel -> TYPE_TELEPHONY (id=${report.telephonyOutputDevice.id}, buf=${minTrackBuf}B, musicVol=$musicVol).")
                 createdTrack = track
                 break
@@ -192,6 +194,7 @@ class GatewayAudioBridge(
             if (createdTrack != null) {
                 audioTrack = createdTrack
             } else {
+                uplinkUsesVoiceStream = false
                 onDiagnostic("WARN: Could not route any AudioTrack to TYPE_TELEPHONY — caller will not hear iPhone mic.")
             }
         } else {
@@ -342,6 +345,8 @@ class GatewayAudioBridge(
 
     fun isUplinkTrackActive(): Boolean = running.get() && audioTrack != null
 
+    fun isUplinkUsingVoiceStream(): Boolean = running.get() && audioTrack != null && uplinkUsesVoiceStream
+
     fun writeRemoteUplinkPcm(pcmFrame: ByteArray) {
         if (!running.get() || audioTrack == null) return
         val n = rxFrameCount.incrementAndGet()
@@ -396,6 +401,7 @@ class GatewayAudioBridge(
     private fun releaseUplinkTrack() {
         val track = audioTrack
         audioTrack = null
+        uplinkUsesVoiceStream = false
         runCatching {
             track?.stop()
             track?.release()

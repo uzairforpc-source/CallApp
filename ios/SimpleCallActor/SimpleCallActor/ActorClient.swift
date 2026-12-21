@@ -78,7 +78,7 @@ final class ActorClient: ObservableObject {
     private let urlSession: URLSession = {
         let cfg = URLSessionConfiguration.default
         // NEVER set a short timeoutIntervalForResource on a WebSocket URLSession — it kills live sockets!
-        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 60 * 60 * 24 * 7
         cfg.waitsForConnectivity = false
         cfg.networkServiceType = .responsiveData
@@ -321,9 +321,13 @@ final class ActorClient: ObservableObject {
     func handleAppBecameActive() {
         syncAppBadge()
         guard isBound else { return }
+        if callState == .idle && keepAliveWhileLocked {
+            BackgroundKeepAlive.shared.ensureRunningIfEnabled()
+        }
         if connectionState == .connected && isSocketAlive {
+            sendHeartbeatProbe()
             // Only re-sync when stale; live Android observers push changes immediately
-            if Date().timeIntervalSince(lastFullSyncAt) > 60 {
+            if Date().timeIntervalSince(lastFullSyncAt) > 120 {
                 syncAllDataSilently()
             }
         } else if !isManualUnpair {
@@ -1156,8 +1160,8 @@ final class ActorClient: ObservableObject {
             }
             return
         }
-        // Let an in-flight connect attempt finish its 7s watchdog instead of resetting it
-        if connectionState == .connecting && Date().timeIntervalSince(connectStartedAt) < 7.0 {
+        // Let an in-flight connect attempt finish its 9s watchdog instead of resetting it
+        if connectionState == .connecting && Date().timeIntervalSince(connectStartedAt) < 9.0 {
             return
         }
         isManualUnpair = false
@@ -1353,8 +1357,8 @@ final class ActorClient: ObservableObject {
 
     private func handleHostFound(_ ip: String, bypassCooldown: Bool = false) {
         if isSocketAlive && webSocketTask?.state == .running { return }
-        // Don't kill an active connect handshake started less than 7.0s ago
-        if connectionState == .connecting && Date().timeIntervalSince(connectStartedAt) < 7.0 { return }
+        // Don't kill an active connect handshake started less than 9.0s ago
+        if connectionState == .connecting && Date().timeIntervalSince(connectStartedAt) < 9.0 { return }
         if !bypassCooldown, let failedAt = failedHostCooldown[ip], Date().timeIntervalSince(failedAt) < 2.5 {
             return
         }
@@ -1426,10 +1430,10 @@ final class ActorClient: ObservableObject {
         // Start receive loop before sending AUTH so replies are never missed
         receiveLoop(task: task, hostAddress: cleanAddr)
 
-        // 7.0s handshake watchdog so slower Hotspot / Doze wakeups finish cleanly
+        // 9.0s handshake watchdog so slower Hotspot / Wi-Fi power-save wakeups finish cleanly
         connectWatchdogTask?.cancel()
         connectWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 7_000_000_000)
+            try? await Task.sleep(nanoseconds: 9_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.webSocketTask === task, !(self.connectionState == .connected && self.isSocketAlive) else { return }
@@ -1532,6 +1536,7 @@ final class ActorClient: ObservableObject {
             statusDetail = "Ready"
             errorBanner = nil
             startHeartbeat()
+            sendHeartbeatProbe()
             startAutoSyncLoop()
             NotificationHelper.shared.requestAuthorization()
             ensureMicrophonePermission()
@@ -1958,8 +1963,8 @@ final class ActorClient: ObservableObject {
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 if self.isBound && !self.isManualUnpair && !(self.connectionState == .connected && self.isSocketAlive) {
-                    // On first retry, immediately re-try the last working IP before doing a full subnet scan
-                    if self.reconnectAttempt == 1 && !hostAddress.isEmpty {
+                    // On first two retries, immediately re-try the last working IP before doing a full subnet scan
+                    if self.reconnectAttempt <= 2 && !hostAddress.isEmpty {
                         self.connectWebSocket(address: hostAddress, pin: nil, token: token)
                     } else {
                         self.startDiscovery()
@@ -2388,7 +2393,7 @@ final class ActorClient: ObservableObject {
                 guard self.webSocketTask === activeTask else { return }
                 if error != nil {
                     self.consecutiveHeartbeatFailures += 1
-                    if self.consecutiveHeartbeatFailures >= 3 {
+                    if self.consecutiveHeartbeatFailures >= 5 && Date().timeIntervalSince(self.lastServerResponseAt) > 20.0 {
                         self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
                     }
                 } else {
@@ -2403,11 +2408,11 @@ final class ActorClient: ObservableObject {
         heartbeatTask = Task {
             var seq: Int64 = 1
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard self.isSocketAlive, let activeTask = self.webSocketTask else { return }
-                    if Date().timeIntervalSince(self.lastServerResponseAt) > 22.0 {
+                    if Date().timeIntervalSince(self.lastServerResponseAt) > 40.0 {
                         self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
                         return
                     }
@@ -2435,7 +2440,7 @@ final class ActorClient: ObservableObject {
                             guard self.webSocketTask === activeTask else { return }
                             if error != nil {
                                 self.consecutiveHeartbeatFailures += 1
-                                if self.consecutiveHeartbeatFailures >= 3 {
+                                if self.consecutiveHeartbeatFailures >= 5 && Date().timeIntervalSince(self.lastServerResponseAt) > 20.0 {
                                     self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
                                 }
                             } else {

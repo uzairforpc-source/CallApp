@@ -35,6 +35,13 @@ final class BackgroundKeepAlive {
         startIfAllowed()
     }
 
+    func ensureRunningIfEnabled() {
+        guard isEnabled, !isPausedForCall else { return }
+        if player?.isPlaying != true {
+            startIfAllowed()
+        }
+    }
+
     private func startIfAllowed() {
         guard isEnabled, !isPausedForCall else { return }
         if player?.isPlaying == true { return }
@@ -52,7 +59,15 @@ final class BackgroundKeepAlive {
                 created.prepareToPlay()
                 player = created
             }
-            player?.play()
+            if player?.play() != true {
+                let wavData = Self.makeSilentWav(sampleRate: 8000, durationSeconds: 1)
+                let recreated = try AVAudioPlayer(data: wavData)
+                recreated.volume = 0.0
+                recreated.numberOfLoops = -1
+                recreated.prepareToPlay()
+                player = recreated
+                recreated.play()
+            }
         } catch {
             // Leave silently unstarted if system denies audio session momentarily
         }
