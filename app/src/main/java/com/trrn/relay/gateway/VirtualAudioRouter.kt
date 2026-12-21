@@ -74,6 +74,8 @@ class VirtualAudioRouter(
     private val savedMixerOriginals = ConcurrentHashMap<Pair<Int, String>, String>()
     // Key: (cardIndex, controlName) -> target mute value to continuously re-assert during call
     private val activeMixerMuteTargets = ConcurrentHashMap<Pair<Int, String>, String>()
+    private val activeMixerOutputKeys = ConcurrentHashMap.newKeySet<Pair<Int, String>>()
+    private val activeMixerMicKeys = ConcurrentHashMap.newKeySet<Pair<Int, String>>()
 
     @Volatile
     var lastRouteNote: String = "Normal phone audio"
@@ -119,13 +121,13 @@ class VirtualAudioRouter(
         }
 
         if (enableVirtualHeadphone && !virtualPlugActive.get()) {
-            val plugged = setVirtualWiredHeadphoneConnected(true)
+            val plugged = setVirtualWiredHeadsetConnected(true)
             if (plugged) {
                 virtualPlugActive.set(true)
                 TelecomStateRegistry.setWiredHeadsetRoute()
                 trySelectWiredCommunicationDevice(am)
-                lastRouteNote = "Virtual 3.5mm headphone + hardware mixer mute · $micTag"
-                onDiagnostic("Virtual 3.5mm headphone engaged (AudioSystem DEVICE_OUT_WIRED_HEADPHONE, $micTag).")
+                lastRouteNote = "Virtual wired headset (spk+mic) + hardware mixer mute · $micTag"
+                onDiagnostic("Virtual 3.5mm wired headset engaged (out+in, $micTag).")
             }
         } else if (!enableVirtualHeadphone && (virtualPlugActive.get() || headsetBroadcastSent.get())) {
             detachVirtualHeadphone(scope)
@@ -292,10 +294,9 @@ class VirtualAudioRouter(
     private fun trySelectWiredCommunicationDevice(am: AudioManager) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         runCatching {
-            val target = am.availableCommunicationDevices.firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
-            }
+            val devices = am.availableCommunicationDevices
+            val target = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+                ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES }
             if (target != null) {
                 if (am.communicationDevice?.id != target.id) {
                     if (am.setCommunicationDevice(target)) {
@@ -423,6 +424,8 @@ class VirtualAudioRouter(
         savedSystemSettings.clear()
         savedMixerOriginals.clear()
         activeMixerMuteTargets.clear()
+        activeMixerOutputKeys.clear()
+        activeMixerMicKeys.clear()
 
         runCatching {
             if (am != null) {
@@ -502,13 +505,13 @@ class VirtualAudioRouter(
 
     private fun detachVirtualHeadphone(scope: CoroutineScope) {
         if (virtualPlugActive.compareAndSet(true, false)) {
-            setVirtualWiredHeadphoneConnected(false)
-            onDiagnostic("Virtual 3.5mm headphone detached — normal audio restored.")
+            setVirtualWiredHeadsetConnected(false)
+            onDiagnostic("Virtual 3.5mm headset detached — normal audio restored.")
         }
         if (headsetBroadcastSent.compareAndSet(true, false)) {
             scope.launch(Dispatchers.IO) {
                 if (RootShell.hasRoot()) {
-                    RootShell.exec("am broadcast -a android.intent.action.HEADSET_PLUG --ei state 0 --ei microphone 0 --es name SimpleCall 2>/dev/null")
+                    RootShell.exec("am broadcast -a android.intent.action.HEADSET_PLUG --ei state 0 --ei microphone 1 --es name SimpleCall 2>/dev/null")
                 }
             }
         }
@@ -537,7 +540,7 @@ class VirtualAudioRouter(
                 if (engaged.get()) {
                     if (enableVirtualHeadphone) {
                         val bRes = if (RootShell.hasRoot()) {
-                            RootShell.exec("am broadcast -a android.intent.action.HEADSET_PLUG --ei state 1 --ei microphone 0 --es name SimpleCall")
+                            RootShell.exec("am broadcast -a android.intent.action.HEADSET_PLUG --ei state 1 --ei microphone 1 --es name SimpleCall")
                         } else {
                             RootCommandResult(-1, "")
                         }
@@ -546,29 +549,29 @@ class VirtualAudioRouter(
                             TelecomStateRegistry.setWiredHeadsetRoute()
                             audioManager?.let { trySelectWiredCommunicationDevice(it) }
                         }
-                        val mutedCount = activeMixerMuteTargets.size
+                        val outMuted = activeMixerOutputKeys.size
+                        val micMuted = activeMixerMicKeys.size
                         val routeStr = TelecomStateRegistry.currentAudioRouteLabel()
-                        val micTag = if (currentMuteAndroidMic) "Android mic off" else "uplink open"
                         lastRouteNote = when {
-                            mutedCount > 0 ->
-                                "Hardware muted ($mutedCount mixer controls) + virtual jack · $micTag"
+                            outMuted > 0 || micMuted > 0 ->
+                                "Hardware muted (${outMuted} spk, ${micMuted} mic) + virtual headset"
                             virtualPlugActive.get() && headsetBroadcastSent.get() ->
-                                "Virtual 3.5mm headphone active + root mute · $micTag"
+                                "Virtual wired headset (spk+mic) + root mute"
                             virtualPlugActive.get() ->
-                                "Virtual 3.5mm audio route + root mute · $micTag"
+                                "Virtual wired headset route + root mute"
                             headsetBroadcastSent.get() ->
-                                "Virtual headset signal + root mute · $micTag"
+                                "Virtual headset signal + root mute"
                             else ->
-                                "Strict root + software mute · $micTag"
+                                "Strict root + software mute"
                         }
                         onDiagnostic("$lastRouteNote [route=$routeStr, mode=${audioManager?.mode ?: -1}, vol=${audioManager?.getStreamVolume(AudioManager.STREAM_VOICE_CALL) ?: -1}]")
                     } else {
-                        val mutedCount = activeMixerMuteTargets.size
-                        val micTag = if (currentMuteAndroidMic) "Android mic off" else "uplink open"
-                        lastRouteNote = if (mutedCount > 0) {
-                            "Hardware muted ($mutedCount mixer controls) · $micTag"
+                        val outMuted = activeMixerOutputKeys.size
+                        val micMuted = activeMixerMicKeys.size
+                        lastRouteNote = if (outMuted > 0 || micMuted > 0) {
+                            "Hardware muted (${outMuted} spk, ${micMuted} mic)"
                         } else {
-                            "Strict root + software mute · $micTag"
+                            "Strict root + software mute"
                         }
                     }
                 }
@@ -706,39 +709,43 @@ class VirtualAudioRouter(
         runCatching {
             if (!RootShell.hasRoot()) return
             val tool = resolveMixerTool() ?: run {
-                if (logSummary) onDiagnostic("Mixer: neither tinymix nor amixer found — relying on root volume + virtual jack.")
+                if (logSummary) onDiagnostic("Mixer: neither tinymix nor amixer found — relying on root volume + virtual headset.")
                 return
             }
             val cards = discoverSoundCards()
-            val newlyMuted = mutableListOf<String>()
+            val newlyMutedOut = mutableListOf<String>()
+            val newlyMutedMic = mutableListOf<String>()
             val candidateHints = mutableListOf<String>()
             val muteCmd = StringBuilder()
 
             for (card in cards) {
                 if (tool.endsWith("amixer")) {
-                    scanAmixerCard(tool, card, newlyMuted, muteCmd, candidateHints)
+                    scanAmixerCard(tool, card, newlyMutedOut, newlyMutedMic, muteCmd, candidateHints)
                 } else {
-                    scanTinymixCard(tool, card, newlyMuted, muteCmd, candidateHints)
+                    scanTinymixCard(tool, card, newlyMutedOut, newlyMutedMic, muteCmd, candidateHints)
                 }
             }
 
             if (muteCmd.isNotEmpty() && engaged.get()) {
                 RootShell.exec(muteCmd.toString(), timeoutMs = 10_000L)
-                val preview = newlyMuted.take(8).joinToString(", ")
-                val suffix = if (newlyMuted.size > 8) " (+${newlyMuted.size - 8} more)" else ""
-                onDiagnostic("Muted ${newlyMuted.size} speaker/earpiece mixer controls: $preview$suffix")
-                val micTag = if (currentMuteAndroidMic) "Android mic off" else "uplink open"
-                lastRouteNote = "Hardware muted (${activeMixerMuteTargets.size} mixer controls) · $micTag"
+                val outTotal = activeMixerOutputKeys.size
+                val micTotal = activeMixerMicKeys.size
+                val preview = (newlyMutedOut.take(5) + newlyMutedMic.take(5)).joinToString(", ")
+                val extra = (newlyMutedOut.size + newlyMutedMic.size) - (minOf(newlyMutedOut.size, 5) + minOf(newlyMutedMic.size, 5))
+                val suffix = if (extra > 0) " (+$extra more)" else ""
+                onDiagnostic("Muted +${newlyMutedOut.size} spk / +${newlyMutedMic.size} mic controls ($outTotal spk, $micTotal mic locked): $preview$suffix")
+                lastRouteNote = "Hardware muted (${outTotal} spk, ${micTotal} mic) + virtual headset"
             } else if (logSummary) {
-                val total = activeMixerMuteTargets.size
+                val outTotal = activeMixerOutputKeys.size
+                val micTotal = activeMixerMicKeys.size
                 val toolName = tool.substringAfterLast('/')
-                onDiagnostic("Mixer check ($toolName, cards=${cards.joinToString(",")}) — $total controls locked silent.")
-                if (total == 0 && candidateHints.isNotEmpty()) {
-                    onDiagnostic("Unmatched mixer hints: ${candidateHints.take(10).joinToString(", ")}")
+                onDiagnostic("Mixer check ($toolName, cards=${cards.joinToString(",")}) — $outTotal spk / $micTotal mic locked silent.")
+                if ((outTotal == 0 || micTotal == 0) && candidateHints.isNotEmpty()) {
+                    onDiagnostic("Unmatched mixer hints: ${candidateHints.take(12).joinToString(", ")}")
                 }
             }
 
-            if (activeMixerMuteTargets.isEmpty() && !mixerDumpWrittenForCall) {
+            if ((activeMixerOutputKeys.isEmpty() || activeMixerMicKeys.isEmpty()) && !mixerDumpWrittenForCall) {
                 mixerDumpWrittenForCall = true
                 val dumpCmd = if (tool.endsWith("amixer")) {
                     cards.joinToString("; ") { c -> "${shQuote(tool)} -c $c contents 2>/dev/null" }
@@ -747,7 +754,7 @@ class VirtualAudioRouter(
                 } else {
                     "${shQuote(tool)} 2>/dev/null"
                 }
-                RootShell.exec("($dumpCmd) | head -n 400 > /data/local/tmp/simplecall_mixer_dump.txt 2>/dev/null", timeoutMs = 6_000L)
+                RootShell.exec("($dumpCmd) | head -n 500 > /data/local/tmp/simplecall_mixer_dump.txt 2>/dev/null", timeoutMs = 6_000L)
             }
         }
     }
@@ -760,8 +767,9 @@ class VirtualAudioRouter(
         val found = probe.output.lines().firstOrNull { it.trim().startsWith("/") }?.trim() ?: return null
         detectedMixerTool = found
         if (!found.endsWith("amixer")) {
-            val dTest = RootShell.exec("${shQuote(found)} -D 0 2>/dev/null | head -n 3")
-            mixerSupportsDashD = dTest.ok && dTest.output.isNotBlank()
+            // Avoid piping into `head` here because SIGPIPE can cause false non-zero exit codes
+            val dTest = RootShell.exec("${shQuote(found)} -D 0 2>/dev/null", timeoutMs = 6_000L)
+            mixerSupportsDashD = dTest.output.contains(Regex("""\b(?:BOOL|INT|ENUM)\b|Number of controls""", RegexOption.IGNORE_CASE))
         } else {
             mixerSupportsDashD = true
         }
@@ -780,7 +788,8 @@ class VirtualAudioRouter(
     private fun scanTinymixCard(
         tool: String,
         card: Int,
-        newlyMuted: MutableList<String>,
+        newlyMutedOut: MutableList<String>,
+        newlyMutedMic: MutableList<String>,
         muteCmd: StringBuilder,
         candidateHints: MutableList<String>
     ) {
@@ -790,8 +799,14 @@ class VirtualAudioRouter(
             if (card != 0) return
             "${shQuote(tool)} 2>/dev/null"
         }
-        val listRes = RootShell.exec(listCmd, timeoutMs = 10_000L)
-        if (!listRes.ok || listRes.output.isBlank()) return
+        var listRes = RootShell.exec(listCmd, timeoutMs = 10_000L)
+        if (listRes.output.isBlank() && mixerSupportsDashD && card == 0) {
+            listRes = RootShell.exec("${shQuote(tool)} 2>/dev/null", timeoutMs = 10_000L)
+            if (listRes.output.isNotBlank()) {
+                mixerSupportsDashD = false
+            }
+        }
+        if (listRes.output.isBlank()) return
 
         // Handle formats:
         // "12  BOOL  1  EAR Switch                               On"
@@ -799,7 +814,7 @@ class VirtualAudioRouter(
         // "25  ENUM  1  Handset_PGA_GAIN                         >0Db 1Db 2Db"
         // "30  INT   2  SPK_VOL                                  50 50 (range 0->100)"
         val lineRegex = Regex("""^\s*\d+\s+(BOOL|INT|ENUM)\s+\d+\s+(.+?)\s{1,}(.+?)\s*$""")
-        val hintKeywords = listOf("spk", "speaker", "ear", "rcv", "receiver", "handset", "amp", "pa_", "pa ", "rx0", "rx1", "rx2", "wsa", "rdac", "pga")
+        val hintKeywords = listOf("spk", "speaker", "ear", "rcv", "receiver", "handset", "amp", "pa_", "pa ", "rx0", "rx1", "rx2", "wsa", "rdac", "pga", "mic", "adc", "dec", "dmic", "amic")
 
         for (rawLine in listRes.output.lines()) {
             val match = lineRegex.find(rawLine) ?: continue
@@ -809,9 +824,12 @@ class VirtualAudioRouter(
             val ctrlName = parsed.first.trim()
             val valueSpec = parsed.second.trim()
             if (ctrlName.isEmpty() || valueSpec.isEmpty()) continue
-            if (!isSafePhysicalOutputControl(ctrlName)) {
+
+            val isOut = isSafePhysicalOutputControl(ctrlName)
+            val isMic = !isOut && isSafePhysicalMicControl(ctrlName)
+            if (!isOut && !isMic) {
                 val low = ctrlName.lowercase()
-                if (candidateHints.size < 16 && hintKeywords.any { low.contains(it) }) {
+                if (candidateHints.size < 18 && hintKeywords.any { low.contains(it) }) {
                     candidateHints.add("c$card:$ctrlName")
                 }
                 continue
@@ -826,7 +844,13 @@ class VirtualAudioRouter(
             savedMixerOriginals.putIfAbsent(key, currentVal)
             activeMixerMuteTargets[key] = targetVal
             muteCmd.append(buildMixerSetCommand(tool, mixerSupportsDashD, card, ctrlName, targetVal))
-            newlyMuted.add("c$card:$ctrlName=$targetVal")
+            if (isMic) {
+                activeMixerMicKeys.add(key)
+                newlyMutedMic.add("c$card:$ctrlName=$targetVal")
+            } else {
+                activeMixerOutputKeys.add(key)
+                newlyMutedOut.add("c$card:$ctrlName=$targetVal")
+            }
         }
     }
 
@@ -933,53 +957,62 @@ class VirtualAudioRouter(
     private fun scanAmixerCard(
         tool: String,
         card: Int,
-        newlyMuted: MutableList<String>,
+        newlyMutedOut: MutableList<String>,
+        newlyMutedMic: MutableList<String>,
         muteCmd: StringBuilder,
         candidateHints: MutableList<String>
     ) {
         val res = RootShell.exec("${shQuote(tool)} -c $card scontrols 2>/dev/null", timeoutMs = 8_000L)
-        if (!res.ok || res.output.isBlank()) return
+        if (res.output.isBlank()) return
         val nameRegex = Regex("""Simple mixer control '([^']+)'""")
         val allNames = nameRegex.findAll(res.output).map { it.groupValues[1] }.distinct().toList()
-        val hintKeywords = listOf("spk", "speaker", "ear", "rcv", "receiver", "handset", "amp", "pa_", "pa ")
-        val matched = allNames.filter { name ->
-            val ok = isSafePhysicalOutputControl(name)
-            if (!ok && candidateHints.size < 16 && hintKeywords.any { name.lowercase().contains(it) }) {
-                candidateHints.add("c$card:$name")
+        val hintKeywords = listOf("spk", "speaker", "ear", "rcv", "receiver", "handset", "amp", "pa_", "pa ", "mic", "adc", "dec")
+        val matched = allNames.mapNotNull { name ->
+            val isOut = isSafePhysicalOutputControl(name)
+            val isMic = !isOut && isSafePhysicalMicControl(name)
+            if (!isOut && !isMic) {
+                if (candidateHints.size < 18 && hintKeywords.any { name.lowercase().contains(it) }) {
+                    candidateHints.add("c$card:$name")
+                }
+                null
+            } else {
+                name to isMic
             }
-            ok
-        }.take(36)
+        }.take(48)
 
-        for (name in matched) {
+        for ((name, isMic) in matched) {
             val getRes = RootShell.exec("${shQuote(tool)} -c $card sget ${shQuote(name)} 2>/dev/null", timeoutMs = 3_000L)
-            if (!getRes.ok || getRes.output.isBlank()) continue
+            if (getRes.output.isBlank()) continue
             val out = getRes.output
             val isMute = name.lowercase().contains("mute") && !name.lowercase().contains("unmute")
+            val key = card to name
+            fun recordTarget(cur: String, tgt: String) {
+                savedMixerOriginals.putIfAbsent(key, cur)
+                activeMixerMuteTargets[key] = tgt
+                muteCmd.append(buildMixerSetCommand(tool, true, card, name, tgt))
+                if (isMic) {
+                    activeMixerMicKeys.add(key)
+                    newlyMutedMic.add("c$card:$name=$tgt")
+                } else {
+                    activeMixerOutputKeys.add(key)
+                    newlyMutedOut.add("c$card:$name=$tgt")
+                }
+            }
             val isSwitch = out.contains("[on]") || out.contains("[off]")
             if (isSwitch) {
                 val cur = if (out.contains("[on]")) "on" else "off"
                 val tgt = if (isMute) "on" else "off"
-                if (cur != tgt) {
-                    savedMixerOriginals.putIfAbsent(card to name, cur)
-                    activeMixerMuteTargets[card to name] = tgt
-                    muteCmd.append(buildMixerSetCommand(tool, true, card, name, tgt))
-                    newlyMuted.add("c$card:$name=$tgt")
-                }
+                if (cur != tgt) recordTarget(cur, tgt)
                 continue
             }
-            val limitsMatch = Regex("""Limits:\s*(?:Playback\s+)?(-?\d+)\s*-\s*(-?\d+)""").find(out)
-            val valMatch = Regex("""(?::\s*Playback\s+|:\s*)(-?\d+)\s*\[""").find(out)
+            val limitsMatch = Regex("""Limits:\s*(?:Playback\s+|Capture\s+)?(-?\d+)\s*-\s*(-?\d+)""").find(out)
+            val valMatch = Regex("""(?::\s*(?:Playback|Capture)\s+|:\s*)(-?\d+)\s*\[""").find(out)
             if (limitsMatch != null && valMatch != null) {
                 val minVal = limitsMatch.groupValues[1]
                 val maxVal = limitsMatch.groupValues[2]
                 val curVal = valMatch.groupValues[1]
                 val tgtVal = if (isMute) maxVal else minVal
-                if (curVal != tgtVal) {
-                    savedMixerOriginals.putIfAbsent(card to name, curVal)
-                    activeMixerMuteTargets[card to name] = tgtVal
-                    muteCmd.append(buildMixerSetCommand(tool, true, card, name, tgtVal))
-                    newlyMuted.add("c$card:$name=$tgtVal")
-                }
+                if (curVal != tgtVal) recordTarget(curVal, tgtVal)
                 continue
             }
             val itemsLine = out.lines().firstOrNull { it.trim().startsWith("Items:") }
@@ -995,10 +1028,7 @@ class VirtualAudioRouter(
                             ?: pickLowestDbChoice(choices)
                     }
                     if (targetItem != null && !currentItem.equals(targetItem, true)) {
-                        savedMixerOriginals.putIfAbsent(card to name, currentItem)
-                        activeMixerMuteTargets[card to name] = targetItem
-                        muteCmd.append(buildMixerSetCommand(tool, true, card, name, targetItem))
-                        newlyMuted.add("c$card:$name=$targetItem")
+                        recordTarget(currentItem, targetItem)
                     }
                 }
             }
@@ -1057,30 +1087,73 @@ class VirtualAudioRouter(
         val exactOrPrefix = listOf(
             "ear_s", "ear switch", "ear pa", "ear_pa", "ear amp", "ear_amp", "ear gain",
             "ear mute", "ear_mute", "ear_rdac", "ear_dig", "ear_vol", "ear_dac", "ear_out",
-            "earo", "earpiece", "receiver", "rcv_amp", "rcv switch", "rcv_switch", "rcv pa",
-            "rcv_pa", "rcv gain", "rcv volume", "rcv_vol", "rcv mute", "rcv_mute", "rcv_dig",
-            "rcv_dac", "rcv_out", "ext_rec_amp", "handset", "epout", "vol_ear",
+            "ear_en", "ear0", "ear1", "earo", "earpiece", "receiver", "rcv_amp", "rcv switch",
+            "rcv_switch", "rcv pa", "rcv_pa", "rcv gain", "rcv volume", "rcv_vol", "rcv mute",
+            "rcv_mute", "rcv_dig", "rcv_dac", "rcv_out", "rcv_en", "rcv_boost", "ext_rec_amp",
+            "ext_rcv", "handset", "epout", "vol_ear",
             "speaker", "spk switch", "spk_switch", "spk pa", "spk_pa", "spk amp", "spk_amp",
             "spk_vol", "spk volume", "spk gain", "spk_gain", "spk mute", "spk_mute", "spk_dig",
-            "spk_out", "spk_dac", "spk_rdac", "spk_pga", "spkr", "ext_speaker", "ext_spk",
+            "spk_out", "spk_dac", "spk_rdac", "spk_pga", "spk_en", "spk_l", "spk_r", "l_spk",
+            "r_spk", "spk_boost", "spkr", "spkrleft", "spkrright", "spkrmono", "ext_speaker",
+            "ext_spk", "int_spk", "main speaker", "sub speaker", "bottom speaker", "top speaker",
             "l_speaker", "r_speaker", "top_spk", "bot_spk", "sub_spk", "main_spk", "vol_spk",
             "smartpa", "smart_pa", "pa enable", "pa_enable", "pa switch", "pa_switch",
-            "pa_mute", "pa mute", "pa_gain", "pa_vol", "pa_l", "pa_r",
+            "pa_en", "pa_mute", "pa mute", "pa_gain", "pa_vol", "pa_boost", "pa_l", "pa_r",
             "tfa", "aw88", "aw87", "fs16", "fs18", "sia81", "cs35l", "cs40l", "max98",
-            "tas25", "rt55", "nau88", "es92", "wsa_rx", "wsa rx", "wsa_pa", "spkout",
-            "audio_amp", "audio_speaker", "audio_earpiece", "amp_switch", "amp switch",
-            "amp_gain", "amp gain", "headset_speaker_amp",
+            "tas25", "rt55", "nau88", "es92", "mt635", "mt636", "wsa_rx", "wsa rx", "wsa_pa",
+            "spkout", "audio_amp", "audio_speaker", "audio_earpiece", "amp_switch", "amp switch",
+            "amp_en", "amp_gain", "amp gain", "headset_speaker_amp",
             "hphl", "hphr", "hph ", "hph_", "headphone", "headset volume", "headset_pga",
-            "headset_vol", "hpout", "lol_", "lor_", "lineout", "dl1_gain", "dl2_gain",
+            "headset_vol", "hpout", "lol_", "lor_", "lo1_", "lo2_", "lineout", "dl1_gain", "dl2_gain",
             "dvc_rx", "dac volume", "dac gain"
         )
         if (exactOrPrefix.any { n.contains(it) }) return true
+        if (Regex("""\brcv\b""").containsMatchIn(n)) return true
 
         // Qualcomm / Bolero / WCD codec RX Digital Volume controls (strictly post-AFE hardware codec gain)
-        if (Regex("""^(?:rx_|wcd_|bolero_)?rx\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
+        if (Regex("""^(?:rx_macro\s+|rx_|wcd_|bolero_)?rx\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
         if (Regex("""^wsa_rx\d+\s+digital\s+volume$""").matches(n)) return true
         if (Regex("""^(?:rx_macro\s+)?rx\s*int\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
         if (Regex("""^cdc_rx\d+\s+digital\s+volume$""").matches(n)) return true
+
+        return false
+    }
+
+    /**
+     * Hardware microphone filter:
+     * Mutes ONLY physical analog/digital microphone input stages (ADC/DEC/DMIC/AMIC/MICBIAS/
+     * TX Digital Volume/UL_PGA) so the Android room mic is completely dead during relayed calls
+     * WITHOUT touching modem DSP incall_music (TYPE_TELEPHONY) uplink injection or VOICE_CALL capture.
+     */
+    private fun isSafePhysicalMicControl(rawName: String): Boolean {
+        val n = rawName.lowercase().trim()
+        if (n.isEmpty()) return false
+
+        val blockedMicTokens = listOf(
+            "voice_call", "voc", "incall", "in_call", "telephony", "modem", "afe", "q6",
+            "mmode", "slim", "mi2s", "tdm", "i2s", "pcm", "bgs", "speech_", "md_", "dsp",
+            "multimedia", "loopback", "voip", "mux", "mixer", "routing", "record", "capture",
+            "vi_", "iv_", "anc", "ecns", "sidetone", "comp", "spkr", "speaker", "earpiece",
+            "ear_", "hph", "wsa"
+        )
+        if (blockedMicTokens.any { n.contains(it) }) return false
+        if (Regex("""\bear\b""").containsMatchIn(n)) return false
+
+        val micAllow = listOf(
+            "dmic", "amic", "micbias", "mic_bias", "mic pga", "mic_pga", "audio_mic_pga",
+            "pga_mic", "mic switch", "mic_switch", "mic mute", "mic_mute", "mic volume",
+            "mic_vol", "mic gain", "mic_gain", "main mic", "sub mic", "rear mic", "back mic",
+            "handset mic", "headset mic", "builtin mic", "int_mic", "ext_mic", "in_mic",
+            "adc_gain", "adc volume", "ul_pga", "ul1_gain", "ul2_gain", "tx_adc"
+        )
+        if (micAllow.any { n.contains(it) }) return true
+
+        // Codec TX/DEC/ADC per-channel volume & switches (strictly physical mic front-end)
+        if (Regex("""^(?:tx_|wcd_|bolero_)?tx\d+\s+(?:mix\s+)?digital\s+volume$""").matches(n)) return true
+        if (Regex("""^(?:tx_)?dec\d+\s+volume$""").matches(n)) return true
+        if (Regex("""^adc\d+\s+(?:volume|gain|switch)$""").matches(n)) return true
+        if (Regex("""^adc\d+\s+ch\d+\s+(?:volume|gain|switch)$""").matches(n)) return true
+        if (Regex("""^tx_dec\d+\s+(?:volume|switch)$""").matches(n)) return true
 
         return false
     }
@@ -1090,9 +1163,26 @@ class VirtualAudioRouter(
     // MARK: - Private AudioSystem Helpers
 
     @SuppressLint("PrivateApi")
-    private fun setVirtualWiredHeadphoneConnected(connected: Boolean): Boolean {
+    private fun setVirtualWiredHeadsetConnected(connected: Boolean): Boolean {
         val state = if (connected) DEVICE_STATE_AVAILABLE else DEVICE_STATE_UNAVAILABLE
-        val modernOk = runCatching {
+        // Plug BOTH output (ROLE_OUTPUT=2, TYPE_WIRED_HEADSET=3) and input (ROLE_INPUT=1, TYPE_WIRED_HEADSET=3)
+        // so Android routes BOTH speaker AND microphone away from the internal earpiece/speaker and room mic.
+        val modernOutOk = invokeSetDeviceConnectionStateModern(role = 2, type = 3, state = state)
+        val modernInOk = invokeSetDeviceConnectionStateModern(role = 1, type = 3, state = state)
+        if (modernOutOk || modernInOk) return true
+
+        // Legacy signatures: try WIRED_HEADSET (out + in) first, then WIRED_HEADPHONE
+        val legacyOutOk = invokeSetDeviceConnectionStateLegacy(DEVICE_OUT_WIRED_HEADSET, state)
+        val legacyInOk = invokeSetDeviceConnectionStateLegacy(DEVICE_IN_WIRED_HEADSET, state)
+        if (legacyOutOk || legacyInOk) return true
+
+        return invokeSetDeviceConnectionStateModern(role = 2, type = 4, state = state) ||
+            invokeSetDeviceConnectionStateLegacy(DEVICE_OUT_WIRED_HEADPHONE, state)
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun invokeSetDeviceConnectionStateModern(role: Int, type: Int, state: Int): Boolean {
+        return runCatching {
             val audioSystemClass = Class.forName("android.media.AudioSystem")
             val attrClass = Class.forName("android.media.AudioDeviceAttributes")
             val ctor = attrClass.getConstructor(
@@ -1100,8 +1190,7 @@ class VirtualAudioRouter(
                 Int::class.javaPrimitiveType,
                 String::class.java
             )
-            // ROLE_OUTPUT = 2, AudioDeviceInfo.TYPE_WIRED_HEADPHONES = 4
-            val attrs = ctor.newInstance(2, 4, "")
+            val attrs = ctor.newInstance(role, type, "")
             val method = audioSystemClass.getMethod(
                 "setDeviceConnectionState",
                 attrClass,
@@ -1111,9 +1200,11 @@ class VirtualAudioRouter(
             val res = method.invoke(null, attrs, state, AUDIO_FORMAT_DEFAULT) as? Int ?: -1
             res == 0
         }.getOrDefault(false)
-        if (modernOk) return true
+    }
 
-        val legacy5Ok = runCatching {
+    @SuppressLint("PrivateApi")
+    private fun invokeSetDeviceConnectionStateLegacy(device: Int, state: Int): Boolean {
+        val ok5 = runCatching {
             val audioSystemClass = Class.forName("android.media.AudioSystem")
             val method = audioSystemClass.getMethod(
                 "setDeviceConnectionState",
@@ -1125,15 +1216,15 @@ class VirtualAudioRouter(
             )
             val res = method.invoke(
                 null,
-                DEVICE_OUT_WIRED_HEADPHONE,
+                device,
                 state,
                 "",
-                "SimpleCallVirtualJack",
+                "SimpleCallVirtualHeadset",
                 AUDIO_FORMAT_DEFAULT
             ) as? Int ?: -1
             res == 0
         }.getOrDefault(false)
-        if (legacy5Ok) return true
+        if (ok5) return true
 
         return runCatching {
             val audioSystemClass = Class.forName("android.media.AudioSystem")
@@ -1146,10 +1237,10 @@ class VirtualAudioRouter(
             )
             val res = method.invoke(
                 null,
-                DEVICE_OUT_WIRED_HEADPHONE,
+                device,
                 state,
                 "",
-                "SimpleCallVirtualJack"
+                "SimpleCallVirtualHeadset"
             ) as? Int ?: -1
             res == 0
         }.getOrDefault(false)
@@ -1266,7 +1357,9 @@ class VirtualAudioRouter(
         private const val DEVICE_OUT_AUX_LINE = 0x200000
         private const val DEVICE_OUT_SPEAKER_SAFE = 0x400000
         private const val DEVICE_OUT_USB_HEADSET = 0x4000000
+        private const val DEVICE_OUT_DEFAULT = 0x40000000
         private const val DEVICE_OUT_TELEPHONY_TX = 0x10000
+        private const val DEVICE_IN_WIRED_HEADSET = -0x7ffffff0 // 0x80000010
         private val VOICE_OUTPUT_DEVICES = intArrayOf(
             DEVICE_OUT_EARPIECE,
             DEVICE_OUT_SPEAKER,
@@ -1278,7 +1371,8 @@ class VirtualAudioRouter(
             DEVICE_OUT_LINE,
             DEVICE_OUT_AUX_LINE,
             DEVICE_OUT_ANLG_DOCK_HEADSET,
-            DEVICE_OUT_DGTL_DOCK_HEADSET
+            DEVICE_OUT_DGTL_DOCK_HEADSET,
+            DEVICE_OUT_DEFAULT
         )
         private const val FOR_COMMUNICATION = 0
         private const val FOR_MEDIA = 1

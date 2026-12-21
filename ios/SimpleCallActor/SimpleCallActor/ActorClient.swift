@@ -540,6 +540,8 @@ final class ActorClient: ObservableObject {
 
     func toggleSpeaker() {
         speakerOn.toggle()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        callKit.isSpeakerOn = speakerOn
         audioBridge?.setSpeaker(speakerOn)
     }
 
@@ -1684,6 +1686,7 @@ final class ActorClient: ObservableObject {
                 audioStatusNote = nil
                 muted = false
                 speakerOn = false
+                callKit.isSpeakerOn = false
                 callDurationSec = 0
                 callDirection = "out"
                 activeRequestId = nil
@@ -2224,6 +2227,7 @@ final class ActorClient: ObservableObject {
         activeAudioBridgePort = nil
         muted = false
         speakerOn = false
+        callKit.isSpeakerOn = false
         callDirection = "out"
         activeRequestId = nil
         activeNumber = ""
@@ -2260,6 +2264,7 @@ final class ActorClient: ObservableObject {
         activeAudioBridgePort = nil
         muted = false
         speakerOn = false
+        callKit.isSpeakerOn = false
         callDirection = "out"
         activeRequestId = nil
         activeNumber = ""
@@ -3012,6 +3017,7 @@ final class IosUdpAudioBridge {
     private var isAecEnabled: Bool
     private var useNodeVoiceProcessing: Bool
     private var isSpeakerOn: Bool
+    private var lastSpeakerChangeAt: CFAbsoluteTime = 0
     private var running = false
     private var sourceAttached = false
     private var micTapInstalled = false
@@ -3090,10 +3096,34 @@ final class IosUdpAudioBridge {
     func setSpeaker(_ speakerOn: Bool) {
         stateLock.lock()
         self.isSpeakerOn = speakerOn
+        self.lastSpeakerChangeAt = CFAbsoluteTimeGetCurrent()
+        let active = self.running
         stateLock.unlock()
-        audioQueue.async {
-            let session = AVAudioSession.sharedInstance()
-            try? session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.configureAudioSession(speakerOn: speakerOn)
+            if active && !self.engine.isRunning {
+                self.engine.prepare()
+                try? self.engine.start()
+            }
+            // Double-check route 150ms later in case CallKit / CoreAudio deferred port arbitration
+            self.audioQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let desired = self.isSpeakerOn
+                let stillActive = self.running
+                self.stateLock.unlock()
+                guard stillActive else { return }
+                let session = AVAudioSession.sharedInstance()
+                let onSpeaker = session.currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+                if desired != onSpeaker {
+                    self.stateLock.lock()
+                    self.lastSpeakerChangeAt = CFAbsoluteTimeGetCurrent()
+                    self.stateLock.unlock()
+                    try? session.overrideOutputAudioPort(desired ? .speaker : .none)
+                }
+            }
         }
     }
 
@@ -3201,8 +3231,23 @@ final class IosUdpAudioBridge {
         let configObs = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             self?.handleEngineOrRouteChanged(reinstallMic: true)
         }
-        let routeObs = nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.handleEngineOrRouteChanged(reinstallMic: true)
+        let routeObs = nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self else { return }
+            let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let reason = rawReason.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+            // Ignore self-triggered override/category route callbacks so switching to speaker never loops back to earpiece
+            if reason == .override || reason == .categoryChange || reason == .noSuitableRouteForCategory {
+                self.stateLock.lock()
+                let elapsed = CFAbsoluteTimeGetCurrent() - self.lastSpeakerChangeAt
+                self.stateLock.unlock()
+                if elapsed < 1.0 {
+                    return
+                }
+            }
+            let shouldReinstallMic = (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .routeConfigurationChange || reason == .wakeFromSleep)
+            if shouldReinstallMic {
+                self.handleEngineOrRouteChanged(reinstallMic: true)
+            }
         }
         let interruptObs = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             guard let self,
@@ -3481,20 +3526,32 @@ final class IosUdpAudioBridge {
     private func configureAudioSession(speakerOn: Bool) {
         let session = AVAudioSession.sharedInstance()
         stateLock.lock()
-        let mode: AVAudioSession.Mode = isAecEnabled ? .voiceChat : .default
+        let aec = isAecEnabled
+        self.lastSpeakerChangeAt = CFAbsoluteTimeGetCurrent()
         stateLock.unlock()
+        // Use .videoChat with .defaultToSpeaker for loudspeaker (Apple's tuned speakerphone AEC mode)
+        // and .voiceChat without .defaultToSpeaker for the internal earpiece.
+        let mode: AVAudioSession.Mode = aec ? (speakerOn ? .videoChat : .voiceChat) : .default
         let options: AVAudioSession.CategoryOptions = speakerOn
             ? [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
             : [.allowBluetooth, .allowBluetoothA2DP]
         do {
             try session.setCategory(.playAndRecord, mode: mode, options: options)
         } catch {
-            try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth])
+            try? session.setCategory(.playAndRecord, mode: .default, options: options)
         }
         try? session.setPreferredSampleRate(ActorConstants.sampleRate)
         try? session.setPreferredIOBufferDuration(0.02)
         try? session.setPreferredInputNumberOfChannels(1)
         try? session.setActive(true)
-        try? session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+        do {
+            try session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+        } catch {
+            if speakerOn {
+                try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
+                try? session.setActive(true)
+                try? session.overrideOutputAudioPort(.speaker)
+            }
+        }
     }
 }

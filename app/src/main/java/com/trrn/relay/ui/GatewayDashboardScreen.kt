@@ -144,9 +144,9 @@ fun GatewayDashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Mute Actual Phone Speaker", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("Mute Actual Phone Speaker & Mic", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Zeroes earpiece/speaker volume and mutes output mixers during relayed calls while keeping the cellular uplink open for your iPhone mic.",
+                                    "Zeroes earpiece/speaker volume and mutes both physical speaker and physical mic mixers while keeping the cellular uplink open for your iPhone mic.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFF475569)
                                 )
@@ -163,9 +163,9 @@ fun GatewayDashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Mute Android room mic during call", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("Extra: Force software mic mute flag", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Off by default. Some phones mute the iPhone voice uplink too when Android's microphone mute flag is enabled.",
+                                    "Hardware mic mixers are already muted above. Only turn this on if room sound still leaks—turn off if it silences your iPhone mic.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFF475569)
                                 )
@@ -182,9 +182,9 @@ fun GatewayDashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Simulate 3.5mm Headphone Plug", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("Simulate 3.5mm Wired Headset (with mic)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Engages a virtual wired headphone route (no mic) when calls start and unplugs it automatically when calls end.",
+                                    "Routes both call speaker and mic onto a silent virtual wired headset during calls and unplugs automatically when calls end.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFF475569)
                                 )

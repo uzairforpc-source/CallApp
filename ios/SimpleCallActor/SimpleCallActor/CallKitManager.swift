@@ -19,6 +19,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
     private let callController = CXCallController()
     private(set) var currentCallUUID: UUID?
     private var isCallKitAudioActive = false
+    var isSpeakerOn: Bool = false
 
     private override init() {
         let config = CXProviderConfiguration()
@@ -186,8 +187,17 @@ final class CallKitManager: NSObject, CXProviderDelegate {
 
     private func configureVoiceAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+        let mode: AVAudioSession.Mode = isSpeakerOn ? .videoChat : .voiceChat
+        let options: AVAudioSession.CategoryOptions = isSpeakerOn
+            ? [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
+            : [.allowBluetooth, .allowBluetoothA2DP]
+        do {
+            try session.setCategory(.playAndRecord, mode: mode, options: options)
+        } catch {
+            try? session.setCategory(.playAndRecord, mode: .default, options: options)
+        }
         try? session.setPreferredSampleRate(ActorConstants.sampleRate)
         try? session.setPreferredIOBufferDuration(0.015)
+        try? session.overrideOutputAudioPort(isSpeakerOn ? .speaker : .none)
     }
 }
