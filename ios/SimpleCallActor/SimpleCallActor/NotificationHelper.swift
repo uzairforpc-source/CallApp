@@ -483,11 +483,15 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         let content = UNMutableNotificationContent()
         content.title = "\(count) Unread Messages"
         content.body = "Latest from \(latestSender) and more arrived while disconnected."
-        content.sound = messageSound
+        if smsSoundReady {
+            content.sound = UNNotificationSound(named: UNNotificationSoundName(Self.smsSoundFileName))
+        } else {
+            content.sound = .default
+        }
         content.badge = NSNumber(value: max(1, badgeCount))
         content.threadIdentifier = "messages-summary"
         content.interruptionLevel = .timeSensitive
-        content.userInfo = ["kind": "sms"]
+        content.userInfo = ["route": "messages"]
 
         let req = UNNotificationRequest(identifier: "sms-missed-summary", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
