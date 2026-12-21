@@ -98,6 +98,7 @@ fun GatewayDashboardScreen(
     onDismissUssd: () -> Unit = {},
     onToggleMuteHardware: (Boolean) -> Unit = {},
     onToggleVirtualHeadphone: (Boolean) -> Unit = {},
+    onToggleMuteAndroidMic: (Boolean) -> Unit = {},
     onToggleAutoNetwork: (Boolean) -> Unit = {},
     onSaveHotspotConfig: (String, String) -> Unit = { _, _ -> },
     onInstallApkUpdate: () -> Unit = {},
@@ -143,9 +144,9 @@ fun GatewayDashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Mute Actual Phone & Mic", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("Mute Actual Phone Speaker", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Zeroes earpiece/speaker volume and disables the Android mic during relayed calls (including pre-call carrier voice/ads).",
+                                    "Zeroes earpiece/speaker volume and mutes output mixers during relayed calls while keeping the cellular uplink open for your iPhone mic.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFF475569)
                                 )
@@ -153,6 +154,25 @@ fun GatewayDashboardScreen(
                             Switch(
                                 checked = state.muteActualHardware,
                                 onCheckedChange = onToggleMuteHardware
+                            )
+                        }
+                        HorizontalDivider(color = Color(0xFFF1F5F9))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Text("Mute Android room mic during call", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "Off by default. Some phones mute the iPhone voice uplink too when Android's microphone mute flag is enabled.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF475569)
+                                )
+                            }
+                            Switch(
+                                checked = state.muteAndroidMicDuringRelay,
+                                onCheckedChange = onToggleMuteAndroidMic
                             )
                         }
                         HorizontalDivider(color = Color(0xFFF1F5F9))
@@ -195,9 +215,9 @@ fun GatewayDashboardScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text("Auto Wi-Fi & Hotspot (No Bluetooth)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("Auto Wi-Fi & Hotspot", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Turns Wi-Fi ON and connects to your saved Wi-Fi. If not found, opens Hotspot automatically so iPhone just joins it. When your saved Wi-Fi returns, turns Hotspot off and reconnects.",
+                                    "Turns Wi-Fi ON and connects to your saved Wi-Fi. If iPhone is not found on Wi-Fi, opens Hotspot automatically, then turns Hotspot off after 5 minutes without connection or when saved Wi-Fi returns.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFF475569)
                                 )

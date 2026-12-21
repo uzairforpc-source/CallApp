@@ -1073,27 +1073,9 @@ struct IosContactsView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    Button {
-                        client.importFromiPhoneContacts()
-                    } label: {
-                        Label("Import from iPhone Contacts", systemImage: "person.badge.plus")
-                    }
-                    Button {
-                        client.importFromActualPhone()
-                    } label: {
-                        Label("Import from Actual Phone", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    if let msg = client.contactStatusMessage {
-                        Text(msg)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
-
                 Section("All Contacts (\(filteredContacts.count))") {
                     if filteredContacts.isEmpty {
-                        Text("No contacts yet. Import from iPhone or your Actual phone above.")
+                        Text("No contacts yet. Tap + above or open Settings → Contacts to sync or import.")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     } else {
@@ -1683,12 +1665,18 @@ struct IosSettingsView: View {
                     }
                 }
 
-                Section(header: Text("Bluetooth Auto-Wake (Optional)"), footer: Text("When both paired phones spot each other over Bluetooth, Actor immediately reconnects over Wi-Fi or Hotspot. On Android with Root, Wi-Fi can re-enable automatically.")) {
-                    Toggle("Bluetooth Proximity Auto-Wake", isOn: Binding(
-                        get: { client.bluetoothWakeEnabled },
-                        set: { client.toggleBluetoothWake($0) }
-                    ))
-                    Text(client.bluetoothStatusText)
+                Section(header: Text("Contacts"), footer: Text("Contacts sync once automatically when you first pair. Tap \"Update Contacts\" anytime to add new contacts from your Actual phone without overwriting saved ones.")) {
+                    Button {
+                        client.importFromActualPhone()
+                    } label: {
+                        Label("Update Contacts from Actual Phone", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    Button {
+                        client.importFromiPhoneContacts()
+                    } label: {
+                        Label("Import from iPhone Contacts", systemImage: "person.badge.plus")
+                    }
+                    Text(client.contactStatusMessage ?? "\(client.contacts.count) contacts saved.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -1767,7 +1755,7 @@ struct IosSettingsView: View {
 
                 Section("About") {
                     LabeledContent("App Name", value: "Phone")
-                    LabeledContent("Version", value: "1.8.7")
+                    LabeledContent("Version", value: "1.9.0")
                     LabeledContent("Actual Phone", value: client.discoveredHostIp ?? "Searching...")
                 }
             }

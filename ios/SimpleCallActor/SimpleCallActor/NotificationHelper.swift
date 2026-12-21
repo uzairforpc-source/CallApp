@@ -479,15 +479,17 @@ final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().add(req)
     }
 
-    func notifyHotspotSignal(ssid: String) {
+    func notifyMissedSmsSummary(count: Int, latestSender: String, badgeCount: Int) {
         let content = UNMutableNotificationContent()
-        content.title = "Actual Phone Hotspot Ready"
-        content.subtitle = ssid
-        content.body = "Saved Wi-Fi unavailable. Join \"\(ssid)\" in iPhone Wi-Fi Settings (enable Auto-Join once) to reconnect."
-        content.sound = .default
+        content.title = "\(count) Unread Messages"
+        content.body = "Latest from \(latestSender) and more arrived while disconnected."
+        content.sound = messageSound
+        content.badge = NSNumber(value: max(1, badgeCount))
+        content.threadIdentifier = "messages-summary"
         content.interruptionLevel = .timeSensitive
+        content.userInfo = ["kind": "sms"]
 
-        let req = UNNotificationRequest(identifier: "hotspot-signal-active", content: content, trigger: nil)
+        let req = UNNotificationRequest(identifier: "sms-missed-summary", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
     }
 

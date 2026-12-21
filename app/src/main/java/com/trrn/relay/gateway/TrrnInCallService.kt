@@ -31,6 +31,15 @@ object TelecomStateRegistry {
     var onEarlyCallAudioGuard: (() -> Unit)? = null
 
     @Volatile
+    var onAudioRouteLeakDetected: ((Int) -> Unit)? = null
+
+    @Volatile
+    private var lastAudioRoute: Int = android.telecom.CallAudioState.ROUTE_EARPIECE
+
+    @Volatile
+    private var lastSupportedRouteMask: Int = 0
+
+    @Volatile
     private var activeService: TrrnInCallService? = null
 
     @Volatile
@@ -84,7 +93,39 @@ object TelecomStateRegistry {
     fun setWiredHeadsetRoute() {
         runOnMain {
             runCatching {
-                activeService?.setAudioRoute(android.telecom.CallAudioState.ROUTE_WIRED_HEADSET)
+                val svc = activeService ?: return@runCatching
+                val mask = svc.callAudioState?.supportedRouteMask ?: lastSupportedRouteMask
+                if ((mask and android.telecom.CallAudioState.ROUTE_WIRED_HEADSET) != 0) {
+                    svc.setAudioRoute(android.telecom.CallAudioState.ROUTE_WIRED_HEADSET)
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun currentAudioRouteLabel(): String {
+        val route = activeService?.callAudioState?.route ?: lastAudioRoute
+        return when (route) {
+            android.telecom.CallAudioState.ROUTE_EARPIECE -> "EARPIECE"
+            android.telecom.CallAudioState.ROUTE_SPEAKER -> "SPEAKER"
+            android.telecom.CallAudioState.ROUTE_WIRED_HEADSET -> "WIRED_HEADSET"
+            android.telecom.CallAudioState.ROUTE_BLUETOOTH -> "BLUETOOTH"
+            else -> "ROUTE_$route"
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun onAudioStateUpdated(audioState: android.telecom.CallAudioState?) {
+        if (audioState == null) return
+        lastAudioRoute = audioState.route
+        lastSupportedRouteMask = audioState.supportedRouteMask
+        if (isActorConnected &&
+            (audioState.route == android.telecom.CallAudioState.ROUTE_EARPIECE ||
+                audioState.route == android.telecom.CallAudioState.ROUTE_SPEAKER)
+        ) {
+            val s = _callState.value
+            if (s == CallState.DIALING || s == CallState.RINGING || s == CallState.ACTIVE) {
+                onAudioRouteLeakDetected?.invoke(audioState.route)
             }
         }
     }
@@ -359,5 +400,11 @@ class TrrnInCallService : InCallService() {
     override fun onCallRemoved(call: Call) {
         super.onCallRemoved(call)
         TelecomStateRegistry.detachCall(call)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onCallAudioStateChanged(audioState: android.telecom.CallAudioState?) {
+        super.onCallAudioStateChanged(audioState)
+        TelecomStateRegistry.onAudioStateUpdated(audioState)
     }
 }

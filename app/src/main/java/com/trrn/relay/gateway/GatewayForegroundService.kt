@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.java_websocket.WebSocket
+import org.java_websocket.framing.Framedata
 import org.java_websocket.handshake.ClientHandshake
 import org.java_websocket.server.WebSocketServer
 import java.net.DatagramPacket
@@ -96,6 +97,7 @@ data class GatewayDashboardState(
     val activeUssdMessage: String? = null,
     val muteActualHardware: Boolean = true,
     val virtualHeadphoneEnabled: Boolean = true,
+    val muteAndroidMicDuringRelay: Boolean = false,
     val virtualHeadphoneActive: Boolean = false,
     val audioRouteNote: String = "Normal phone audio",
     val autoNetworkRecoveryEnabled: Boolean = true,
@@ -128,6 +130,8 @@ class GatewayForegroundService : Service() {
     private var smartNetworkManager: SmartNetworkManager? = null
     private var disconnectCleanupJob: Job? = null
     private var dialerRestoreJob: Job? = null
+    private val dialerStateEpoch = AtomicInteger(0)
+    @Volatile private var lastDialerReconcileAttemptMs: Long = 0L
     private var smsObserver: ContentObserver? = null
     private var callLogObserver: ContentObserver? = null
     private var smsSyncJob: Job? = null
@@ -146,6 +150,7 @@ class GatewayForegroundService : Service() {
     private val pendingRoles = ConcurrentHashMap<WebSocket, String>()
     private val clientRoles = ConcurrentHashMap<WebSocket, String>()
     private val clientLastSeenMs = ConcurrentHashMap<WebSocket, Long>()
+    private val clientSyncJobs = ConcurrentHashMap<WebSocket, Job>()
     private var clientWatchdogJob: Job? = null
     private var lastTerminalUdpAddress: InetSocketAddress? = null
     private val udpSequence = AtomicInteger(0)
@@ -174,6 +179,18 @@ class GatewayForegroundService : Service() {
                 if (!isIncoming || TelecomStateRegistry.callState.value == CallState.ACTIVE) {
                     ensureRelayAudioStarted()
                 }
+            }
+        }
+        TelecomStateRegistry.onAudioRouteLeakDetected = { route ->
+            if (hasCallClientConnected() && prefs.isMuteActualHardwareDuringCall()) {
+                virtualAudioRouter.enforceRouteGuard(
+                    serviceScope,
+                    muteHardware = true,
+                    keepUplinkUnmuted = true,
+                    muteAndroidMic = prefs.isMuteAndroidMicDuringRelay()
+                )
+                val label = if (route == 8) "SPEAKER" else "EARPIECE"
+                appendLog("Re-locked audio silence after ROM switched route to $label.")
             }
         }
         createNotificationChannel()
@@ -272,6 +289,18 @@ class GatewayForegroundService : Service() {
         }
     }
 
+    fun setMuteAndroidMicDuringRelay(enabled: Boolean) {
+        prefs.setMuteAndroidMicDuringRelay(enabled)
+        _state.value = _state.value.copy(muteAndroidMicDuringRelay = enabled)
+        if (hasCallClientConnected() && TelecomStateRegistry.callState.value == CallState.ACTIVE) {
+            engageSilentRelayAudioMode(silenceIncomingRing = false)
+        }
+        appendLog(
+            if (enabled) "Android room mic mute enabled (disable if caller cannot hear iPhone voice)."
+            else "Android room mic left open so modem TX never mutes iPhone voice."
+        )
+    }
+
     fun setAutoNetworkRecoveryEnabled(enabled: Boolean) {
         prefs.setAutoNetworkRecoveryEnabled(enabled)
         _state.value = _state.value.copy(
@@ -324,12 +353,7 @@ class GatewayForegroundService : Service() {
         clientLastSeenMs.clear()
         restoreNormalAudioMode()
         TelecomStateRegistry.isActorConnected = false
-        serviceScope.launch {
-            val (restored, target) = DefaultDialerSwitcher.restoreRealDialer(this@GatewayForegroundService, prefs)
-            if (restored && !target.isNullOrBlank()) {
-                appendLog("Restored real Phone app ($target) as default.")
-            }
-        }
+        syncDefaultDialerImmediate("pairing reset")
         val (newToken, newCode) = prefs.resetGatewayBinding()
         udpCipher = UdpAudioCipher(newToken)
         val localIp = resolveLocalIpv4Address()
@@ -393,6 +417,7 @@ class GatewayForegroundService : Service() {
             checklist = emptyList(),
             muteActualHardware = prefs.isMuteActualHardwareDuringCall(),
             virtualHeadphoneEnabled = prefs.isVirtualHeadphoneEnabled(),
+            muteAndroidMicDuringRelay = prefs.isMuteAndroidMicDuringRelay(),
             virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
             audioRouteNote = virtualAudioRouter.lastRouteNote,
             autoNetworkRecoveryEnabled = prefs.isAutoNetworkRecoveryEnabled(),
@@ -412,16 +437,8 @@ class GatewayForegroundService : Service() {
         startSmartNetworkManager()
         observeTelecomAndSms()
         startSimSignalPolling()
-        // Ensure we snapshot the real Phone app and restore it whenever no iPhone Phone client is connected
-        serviceScope.launch {
-            DefaultDialerSwitcher.captureRealDialerIfNeeded(this@GatewayForegroundService, prefs)
-            if (!hasCallClientConnected() && DefaultDialerSwitcher.isRelayDefaultDialer(this@GatewayForegroundService)) {
-                val (restored, target) = DefaultDialerSwitcher.restoreRealDialer(this@GatewayForegroundService, prefs)
-                if (restored && !target.isNullOrBlank()) {
-                    appendLog("Restored real Phone app ($target) — waiting for iPhone to connect.")
-                }
-            }
-        }
+        // Snapshot the real Phone app and immediately enforce default dialer to match connection state
+        syncDefaultDialerImmediate("startup", refreshAfter = false)
         // Run root & permission checks asynchronously so onStartCommand never blocks the main thread
         refreshChecklist()
     }
@@ -505,6 +522,31 @@ class GatewayForegroundService : Service() {
                     }
                 }
             }
+
+            override fun onLost(network: Network) {
+                smartNetworkManager?.onNetworkChanged()
+                if (authenticatedClients.isEmpty()) return
+                // Probe sockets right away when a network drops so dead connections restore the real dialer fast
+                val dead = mutableListOf<WebSocket>()
+                authenticatedClients.keys.forEach { ws ->
+                    if (!ws.isOpen) {
+                        dead.add(ws)
+                    } else {
+                        runCatching { ws.sendPing() }.onFailure { dead.add(ws) }
+                    }
+                }
+                if (dead.isNotEmpty()) {
+                    dead.forEach { deadWs ->
+                        clientSyncJobs.remove(deadWs)?.cancel()
+                        authenticatedClients.remove(deadWs)
+                        pendingRoles.remove(deadWs)
+                        clientRoles.remove(deadWs)
+                        clientLastSeenMs.remove(deadWs)
+                        runCatching { deadWs.close() }
+                    }
+                    handleAllClientsLostIfEmpty()
+                }
+            }
         }
         networkCallback = callback
         val req = NetworkRequest.Builder()
@@ -559,7 +601,8 @@ class GatewayForegroundService : Service() {
     private fun startWebSocketServer() {
         val server = TrrnWebSocketServer(InetSocketAddress(TrrnConstants.WS_PORT))
         server.isReuseAddr = true
-        server.connectionLostTimeout = 25
+        server.isTcpNoDelay = true
+        server.connectionLostTimeout = 12
         server.start()
         wsServer = server
         startClientWatchdog()
@@ -569,27 +612,76 @@ class GatewayForegroundService : Service() {
         clientWatchdogJob?.cancel()
         clientWatchdogJob = serviceScope.launch {
             while (isActive) {
-                delay(3000L)
-                if (authenticatedClients.isEmpty()) continue
+                delay(2000L)
                 val now = System.currentTimeMillis()
-                val liveCall = TelecomStateRegistry.callState.value
-                val inLiveCall = liveCall == CallState.DIALING || liveCall == CallState.RINGING || liveCall == CallState.ACTIVE
-                val maxIdleMs = if (inLiveCall) 15_000L else 35_000L
-                val stale = authenticatedClients.keys.filter { ws ->
-                    val last = clientLastSeenMs[ws] ?: 0L
-                    !ws.isOpen || (now - last > maxIdleMs)
+                if (authenticatedClients.isNotEmpty()) {
+                    val liveCall = TelecomStateRegistry.callState.value
+                    val inLiveCall = liveCall == CallState.DIALING || liveCall == CallState.RINGING || liveCall == CallState.ACTIVE
+                    val maxIdleMs = if (inLiveCall) 10_000L else 18_000L
+                    val stale = authenticatedClients.keys.filter { ws ->
+                        val last = clientLastSeenMs[ws] ?: 0L
+                        !ws.isOpen || (now - last > maxIdleMs)
+                    }
+                    stale.forEach { deadWs ->
+                        appendLog("Client connection timed out — closing stale socket.")
+                        runCatching { deadWs.close() }
+                        clientSyncJobs.remove(deadWs)?.cancel()
+                        authenticatedClients.remove(deadWs)
+                        pendingRoles.remove(deadWs)
+                        clientRoles.remove(deadWs)
+                        clientLastSeenMs.remove(deadWs)
+                    }
+                    if (stale.isNotEmpty()) {
+                        handleAllClientsLostIfEmpty()
+                    }
                 }
-                stale.forEach { deadWs ->
-                    appendLog("Client connection timed out — closing stale socket.")
-                    runCatching { deadWs.close() }
-                    authenticatedClients.remove(deadWs)
-                    pendingRoles.remove(deadWs)
-                    clientRoles.remove(deadWs)
-                    clientLastSeenMs.remove(deadWs)
+
+                // Safety reconciliation: ensure Android's default Phone app always matches live connection state
+                if (now - lastDialerReconcileAttemptMs > 4_000L && RootShell.hasRoot()) {
+                    val shouldBeRelay = hasCallClientConnected()
+                    val currentlyRelay = DefaultDialerSwitcher.isRelayDefaultDialer(this@GatewayForegroundService)
+                    if (shouldBeRelay != currentlyRelay) {
+                        syncDefaultDialerImmediate(
+                            if (shouldBeRelay) "connected mismatch" else "disconnected mismatch"
+                        )
+                    }
                 }
-                if (stale.isNotEmpty()) {
-                    handleAllClientsLostIfEmpty()
+            }
+        }
+    }
+
+    private fun syncDefaultDialerImmediate(reason: String, refreshAfter: Boolean = true) {
+        val epoch = dialerStateEpoch.incrementAndGet()
+        lastDialerReconcileAttemptMs = System.currentTimeMillis()
+        dialerRestoreJob?.cancel()
+        dialerRestoreJob = serviceScope.launch(Dispatchers.IO) {
+            if (epoch != dialerStateEpoch.get()) return@launch
+            val latestWant = hasCallClientConnected()
+            val changed = if (latestWant) {
+                val wasRelay = DefaultDialerSwitcher.isRelayDefaultDialer(this@GatewayForegroundService)
+                val ok = DefaultDialerSwitcher.switchToRelayDialer(this@GatewayForegroundService, prefs)
+                if (ok && !wasRelay) {
+                    appendLog("iPhone connected ($reason) — Simple Call set as default Phone app.")
+                    true
+                } else {
+                    false
                 }
+            } else {
+                val wasRelay = DefaultDialerSwitcher.isRelayDefaultDialer(this@GatewayForegroundService)
+                val (restored, target) = DefaultDialerSwitcher.restoreRealDialer(this@GatewayForegroundService, prefs)
+                if (restored && wasRelay && !target.isNullOrBlank()) {
+                    appendLog("Disconnected ($reason) — real Phone app ($target) restored immediately.")
+                    true
+                } else {
+                    false
+                }
+            }
+            if (hasCallClientConnected() != latestWant) {
+                syncDefaultDialerImmediate("state changed during switch", refreshAfter = true)
+                return@launch
+            }
+            if (changed && refreshAfter) {
+                refreshChecklist()
             }
         }
     }
@@ -601,10 +693,17 @@ class GatewayForegroundService : Service() {
         if (anyCallClientLeft) return
 
         val liveCall = TelecomStateRegistry.callState.value
-        val inLiveCall = liveCall == CallState.DIALING || liveCall == CallState.RINGING || liveCall == CallState.ACTIVE
+        val dir = TelecomStateRegistry.callDirection.value
+        val isIncomingRinging = liveCall == CallState.RINGING && dir == "in"
+        val inActiveTalk = liveCall == CallState.DIALING || liveCall == CallState.ACTIVE || (liveCall == CallState.RINGING && dir != "in")
         disconnectCleanupJob?.cancel()
-        dialerRestoreJob?.cancel()
-        if (inLiveCall) {
+
+        if (isIncomingRinging) {
+            cancelIncomingAckAndFallbackRing()
+            audioBridge.stopBridge()
+            restoreNormalAudioMode()
+            syncDefaultDialerImmediate("incoming call while disconnected")
+        } else if (inActiveTalk) {
             appendLog("Phone app lost mid-call — ending call in 2s unless Phone reconnects...")
             disconnectCleanupJob = serviceScope.launch {
                 delay(2200L)
@@ -617,27 +716,14 @@ class GatewayForegroundService : Service() {
                     }
                     audioBridge.stopBridge()
                     restoreNormalAudioMode()
-                    val (restored, target) = DefaultDialerSwitcher.restoreRealDialer(this@GatewayForegroundService, prefs)
-                    if (restored && !target.isNullOrBlank()) {
-                        appendLog("iPhone disconnected — real Phone app ($target) restored as default.")
-                    }
-                    refreshChecklist()
+                    syncDefaultDialerImmediate("call lost")
                 }
             }
         } else {
             audioBridge.stopBridge()
             restoreNormalAudioMode()
-            dialerRestoreJob = serviceScope.launch {
-                // Brief grace period so quick Wi-Fi/Hotspot switches don't thrash the system dialer
-                delay(3500L)
-                if (!hasCallClientConnected()) {
-                    val (restored, target) = DefaultDialerSwitcher.restoreRealDialer(this@GatewayForegroundService, prefs)
-                    if (restored && !target.isNullOrBlank()) {
-                        appendLog("iPhone disconnected — real Phone app ($target) restored as default.")
-                    }
-                    refreshChecklist()
-                }
-            }
+            // Restore real Phone app immediately on disconnect so Android calls ring right away
+            syncDefaultDialerImmediate("iPhone disconnected")
         }
     }
 
@@ -645,6 +731,10 @@ class GatewayForegroundService : Service() {
         serviceScope.launch {
             runCatching {
                 val sock = DatagramSocket(TrrnConstants.UDP_PORT)
+                // DSCP EF (0xB8) puts voice packets in the highest-priority Wi-Fi WMM AC_VO queue
+                runCatching { sock.trafficClass = 0xB8 }
+                runCatching { sock.receiveBufferSize = 65536 }
+                runCatching { sock.sendBufferSize = 65536 }
                 udpSocket = sock
                 val buffer = ByteArray(2048)
                 val packet = DatagramPacket(buffer, buffer.size)
@@ -718,7 +808,9 @@ class GatewayForegroundService : Service() {
             scope = serviceScope,
             muteHardware = prefs.isMuteActualHardwareDuringCall(),
             enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
-            silenceIncomingRing = silenceIncomingRing
+            silenceIncomingRing = silenceIncomingRing,
+            keepUplinkUnmuted = true,
+            muteAndroidMic = prefs.isMuteAndroidMicDuringRelay()
         )
         _state.value = _state.value.copy(
             virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
@@ -813,6 +905,9 @@ class GatewayForegroundService : Service() {
                 // When no Phone client is connected, leave Actual phone to work completely like a normal phone
                 if (!hasCallClientConnected()) {
                     audioBridge.stopBridge()
+                    if (callState == CallState.RINGING && DefaultDialerSwitcher.isRelayDefaultDialer(this@GatewayForegroundService)) {
+                        syncDefaultDialerImmediate("call arrived while disconnected")
+                    }
                     return@collect
                 }
 
@@ -846,7 +941,17 @@ class GatewayForegroundService : Service() {
                     // Stream live carrier ringback tone to Actor iPhone once Telecom enters DIALING
                     ensureRelayAudioStarted()
                 } else if (callState == CallState.ACTIVE) {
-                    engageSilentRelayAudioMode()
+                    virtualAudioRouter.onCallBecameActive(
+                        scope = serviceScope,
+                        muteHardware = prefs.isMuteActualHardwareDuringCall(),
+                        enableVirtualHeadphone = prefs.isVirtualHeadphoneEnabled(),
+                        keepUplinkUnmuted = true,
+                        muteAndroidMic = prefs.isMuteAndroidMicDuringRelay()
+                    )
+                    _state.value = _state.value.copy(
+                        virtualHeadphoneActive = virtualAudioRouter.isVirtualPlugActive(),
+                        audioRouteNote = virtualAudioRouter.lastRouteNote
+                    )
                     // Force restart if AudioRecord returned only silence during pre-call/dialing
                     ensureRelayAudioStarted(
                         forceRestart = audioBridge.hasSilentCaptureWarning() || !audioBridge.isCapturing()
@@ -1301,6 +1406,8 @@ class GatewayForegroundService : Service() {
         disconnectCleanupJob?.cancel()
         dialerRestoreJob?.cancel()
         clientWatchdogJob?.cancel()
+        clientSyncJobs.values.forEach { it.cancel() }
+        clientSyncJobs.clear()
         simPollJob?.cancel()
         smsSyncJob?.cancel()
         callLogSyncJob?.cancel()
@@ -1342,6 +1449,11 @@ class GatewayForegroundService : Service() {
             )
         }
 
+        override fun onWebsocketPong(conn: WebSocket, f: Framedata) {
+            super.onWebsocketPong(conn, f)
+            clientLastSeenMs[conn] = System.currentTimeMillis()
+        }
+
         override fun onMessage(conn: WebSocket, message: String) {
             clientLastSeenMs[conn] = System.currentTimeMillis()
             val env = runCatching { TrrnJson.decode(message) }.getOrNull() ?: return
@@ -1356,22 +1468,27 @@ class GatewayForegroundService : Service() {
                         val clientId = env.deviceId ?: "Actor Phone"
                         val role = env.role?.takeIf { it.isNotBlank() } ?: pendingRoles.remove(conn) ?: "terminal"
                         val isMessagesOnly = role == "messages"
+                        // Evict any superseded/zombie socket for the same (deviceId, role) so
+                        // Android never falsely reports "connected" while holding a dead connection.
+                        val replacedSockets = authenticatedClients.entries
+                            .filter { (other, otherId) -> other !== conn && otherId == clientId && clientRoles[other] == role }
+                            .map { it.key }
+                        replacedSockets.forEach { oldWs ->
+                            clientSyncJobs.remove(oldWs)?.cancel()
+                            authenticatedClients.remove(oldWs)
+                            pendingRoles.remove(oldWs)
+                            clientRoles.remove(oldWs)
+                            clientLastSeenMs.remove(oldWs)
+                            runCatching { oldWs.close(1000, "replaced") }
+                        }
                         clientRoles[conn] = role
                         authenticatedClients[conn] = clientId
                         clientLastSeenMs[conn] = System.currentTimeMillis()
                         if (!isMessagesOnly) {
                             disconnectCleanupJob?.cancel()
                             disconnectCleanupJob = null
-                            dialerRestoreJob?.cancel()
-                            dialerRestoreJob = null
                             TelecomStateRegistry.isActorConnected = true
-                            serviceScope.launch {
-                                val switched = DefaultDialerSwitcher.switchToRelayDialer(this@GatewayForegroundService, prefs)
-                                if (switched) {
-                                    appendLog("iPhone connected — Simple Call set as default Phone app.")
-                                }
-                                refreshChecklist()
-                            }
+                            syncDefaultDialerImmediate("AUTH", refreshAfter = replacedSockets.isEmpty())
                         }
                         prefs.setGatewayBound(true)
                         val connectedSsid = smartNetworkManager?.readCurrentWifiSsid()
@@ -1393,7 +1510,11 @@ class GatewayForegroundService : Service() {
                             lastSharedWifiSsid = prefs.getLastSharedWifiSsid(),
                             sharedWifiSsids = prefs.getSharedWifiSsids()
                         )
-                        appendLog(if (isMessagesOnly) "Messages app connected" else "Actor phone connected")
+                        if (replacedSockets.isEmpty()) {
+                            appendLog(if (isMessagesOnly) "Messages app connected" else "Actor phone connected")
+                        } else {
+                            appendLog("Actor phone reconnected cleanly")
+                        }
                         safeSend(
                             conn,
                             TrrnJson.encode(
@@ -1424,22 +1545,26 @@ class GatewayForegroundService : Service() {
                                     )
                                 )
                                 if (liveState == CallState.DIALING || liveState == CallState.ACTIVE) {
-                                    engageSilentRelayAudioMode()
-                                    ensureRelayAudioStarted(forceRestart = !audioBridge.isCapturing())
+                                    serviceScope.launch {
+                                        engageSilentRelayAudioMode()
+                                        ensureRelayAudioStarted(forceRestart = !audioBridge.isCapturing())
+                                    }
                                 }
                             }
                         }
-                        serviceScope.launch {
-                            // Let AUTH_OK + HOST_STATUS flush cleanly before streaming full Contacts/SMS/CallLog
-                            delay(350L)
-                            val contacts = ContactsSmsHelper.readContacts(this@GatewayForegroundService)
-                            val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
-                            safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "CONTACTS_DATA", contacts = contacts)))
-                            safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
+                        clientSyncJobs.remove(conn)?.cancel()
+                        clientSyncJobs[conn] = serviceScope.launch {
+                            // Let AUTH_OK + HOST_STATUS flush instantly before pushing initial data in small steps
+                            delay(100L)
+                            if (!conn.isOpen || !authenticatedClients.containsKey(conn)) return@launch
                             if (!isMessagesOnly) {
                                 val logs = ContactsSmsHelper.readCallLog(this@GatewayForegroundService)
                                 safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "CALL_LOG_DATA", callLogs = logs)))
+                                delay(60L)
                             }
+                            if (!conn.isOpen || !authenticatedClients.containsKey(conn)) return@launch
+                            val history = ContactsSmsHelper.readSmsHistory(this@GatewayForegroundService)
+                            safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "SMS_HISTORY", messages = history)))
                         }
                     } else {
                         appendLog("Wrong passcode entered on Actor phone")
@@ -1460,11 +1585,22 @@ class GatewayForegroundService : Service() {
                         safeSend(conn, TrrnJson.encode(SignalingEnvelope(type = "ERROR", code = "UNAUTHORIZED", message = "Phones are not paired yet.")))
                         return
                     }
-                    placeCellularCall(env.number.orEmpty(), env.simSlot ?: 0, env.requestId)
+                    // Offload Telecom & audio silencing so the WebSocket reader thread never stalls
+                    val num = env.number.orEmpty()
+                    val slot = env.simSlot ?: 0
+                    val reqId = env.requestId
+                    serviceScope.launch(Dispatchers.Default) {
+                        placeCellularCall(num, slot, reqId)
+                    }
                 }
                 "USSD_REQUEST" -> {
                     if (!authenticatedClients.containsKey(conn)) return
-                    executeUssdRequest(env.ussdCode ?: env.number.orEmpty(), env.simSlot ?: 0, env.requestId)
+                    val code = env.ussdCode ?: env.number.orEmpty()
+                    val slot = env.simSlot ?: 0
+                    val reqId = env.requestId
+                    serviceScope.launch(Dispatchers.Default) {
+                        executeUssdRequest(code, slot, reqId)
+                    }
                 }
                 "USSD_CANCEL" -> {
                     if (!authenticatedClients.containsKey(conn)) return
@@ -1487,14 +1623,19 @@ class GatewayForegroundService : Service() {
                 "ANSWER" -> {
                     if (!authenticatedClients.containsKey(conn)) return
                     cancelIncomingAckAndFallbackRing()
-                    TelecomStateRegistry.answerIncomingCall()
+                    serviceScope.launch(Dispatchers.Default) {
+                        TelecomStateRegistry.answerIncomingCall()
+                    }
                     appendLog("Incoming call answered from Actor phone.")
                 }
                 "REJECT" -> {
                     if (!authenticatedClients.containsKey(conn)) return
                     cancelIncomingAckAndFallbackRing()
                     lastCallEndedAtMs = System.currentTimeMillis()
-                    TelecomStateRegistry.rejectIncomingCall(this@GatewayForegroundService)
+                    val reqId = env.requestId
+                    serviceScope.launch(Dispatchers.Default) {
+                        TelecomStateRegistry.rejectIncomingCall(this@GatewayForegroundService)
+                    }
                     broadcastSignaling(
                         SignalingEnvelope(
                             type = "CALL_STATE",
@@ -1502,7 +1643,7 @@ class GatewayForegroundService : Service() {
                             number = TelecomStateRegistry.activeNumber.value.orEmpty(),
                             simSlot = _state.value.activeSimSlot,
                             direction = TelecomStateRegistry.callDirection.value,
-                            requestId = env.requestId,
+                            requestId = reqId,
                             timestamp = System.currentTimeMillis()
                         )
                     )
@@ -1511,7 +1652,10 @@ class GatewayForegroundService : Service() {
                 "HANGUP" -> {
                     if (!authenticatedClients.containsKey(conn)) return
                     lastCallEndedAtMs = System.currentTimeMillis()
-                    TelecomStateRegistry.hangupActiveCall(this@GatewayForegroundService, force = true)
+                    val reqId = env.requestId
+                    serviceScope.launch(Dispatchers.Default) {
+                        TelecomStateRegistry.hangupActiveCall(this@GatewayForegroundService, force = true)
+                    }
                     broadcastSignaling(
                         SignalingEnvelope(
                             type = "CALL_STATE",
@@ -1519,7 +1663,7 @@ class GatewayForegroundService : Service() {
                             number = TelecomStateRegistry.activeNumber.value.orEmpty(),
                             simSlot = _state.value.activeSimSlot,
                             direction = TelecomStateRegistry.callDirection.value,
-                            requestId = env.requestId,
+                            requestId = reqId,
                             timestamp = System.currentTimeMillis()
                         )
                     )
@@ -1595,15 +1739,28 @@ class GatewayForegroundService : Service() {
         }
 
         override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
-            authenticatedClients.remove(conn)
+            clientSyncJobs.remove(conn)?.cancel()
+            val wasPresent = authenticatedClients.remove(conn) != null
             pendingRoles.remove(conn)
             clientRoles.remove(conn)
             clientLastSeenMs.remove(conn)
-            handleAllClientsLostIfEmpty()
+            if (wasPresent) {
+                handleAllClientsLostIfEmpty()
+            }
         }
 
         override fun onError(conn: WebSocket?, ex: Exception) {
             appendLog("Connection notice: ${ex.message}")
+            if (conn != null && !conn.isOpen) {
+                clientSyncJobs.remove(conn)?.cancel()
+                val wasPresent = authenticatedClients.remove(conn) != null
+                pendingRoles.remove(conn)
+                clientRoles.remove(conn)
+                clientLastSeenMs.remove(conn)
+                if (wasPresent) {
+                    handleAllClientsLostIfEmpty()
+                }
+            }
         }
 
         override fun onStart() {

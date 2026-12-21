@@ -9,12 +9,16 @@ import android.telecom.TelecomManager
 import com.trrn.relay.data.AppPreferences
 
 /**
- * Automatically switches Android's Default Phone (Dialer) app:
+ * Automatically switches Android's Default Phone (Dialer) app with immediate effect:
  * - When the paired iPhone Phone app connects -> makes Simple Call default via root so calls stay silent.
- * - When the paired iPhone Phone app disconnects -> restores the real Phone app so normal calls work on Android.
- * - Opening Simple Call manually never forces the user to set it as Default Phone.
+ * - When the paired iPhone Phone app disconnects -> immediately restores the real Phone app so calls
+ *   ring and work normally on Android.
+ * - Uses a lock + multi-method root fallback (RoleManager + remove-role-holder + telecom) so switches
+ *   never race each other and work reliably across Android 9-14 ROMs.
  */
 object DefaultDialerSwitcher {
+    private val switchLock = Any()
+
     private val preferredStockDialers = listOf(
         "com.google.android.dialer",
         "com.samsung.android.dialer",
@@ -63,7 +67,10 @@ object DefaultDialerSwitcher {
      */
     fun captureRealDialerIfNeeded(context: Context, prefs: AppPreferences): String? {
         val ownPkg = context.packageName
-        val current = getCurrentDefaultDialer(context)
+        val current = runCatching {
+            val tm = context.getSystemService(TelecomManager::class.java)
+            tm?.defaultDialerPackage?.takeIf { it.isNotBlank() }
+        }.getOrNull()
         if (!current.isNullOrBlank() && current != ownPkg) {
             prefs.setRealDialerPackage(current)
             return current
@@ -82,40 +89,74 @@ object DefaultDialerSwitcher {
     }
 
     fun switchToRelayDialer(context: Context, prefs: AppPreferences): Boolean {
-        val ownPkg = context.packageName
-        captureRealDialerIfNeeded(context, prefs)
-        if (isRelayDefaultDialer(context)) return true
-        if (!RootShell.hasRoot()) return false
-        return setDefaultDialerViaRoot(ownPkg) && isRelayDefaultDialer(context)
+        synchronized(switchLock) {
+            val ownPkg = context.packageName
+            captureRealDialerIfNeeded(context, prefs)
+            if (isRelayDefaultDialer(context)) return true
+            if (!RootShell.hasRoot()) return false
+            return applyDefaultDialerViaRoot(context, targetPkg = ownPkg, removePkg = null)
+        }
     }
 
     fun restoreRealDialer(context: Context, prefs: AppPreferences): Pair<Boolean, String?> {
-        val ownPkg = context.packageName
-        val target = captureRealDialerIfNeeded(context, prefs)
-            ?: return false to null
+        synchronized(switchLock) {
+            val ownPkg = context.packageName
+            val target = captureRealDialerIfNeeded(context, prefs)
+                ?: return false to null
 
-        if (target == ownPkg) return false to null
-        if (!isRelayDefaultDialer(context)) return true to target
-        if (!RootShell.hasRoot()) return false to target
+            if (target == ownPkg) return false to null
+            if (!isRelayDefaultDialer(context)) return true to target
+            if (!RootShell.hasRoot()) return false to target
 
-        val ok = setDefaultDialerViaRoot(target)
-        val restored = ok && !isRelayDefaultDialer(context)
-        return restored to target
-    }
-
-    private fun setDefaultDialerViaRoot(pkg: String): Boolean {
-        val safePkg = pkg.replace(Regex("[^a-zA-Z0-9._]"), "")
-        if (safePkg.isBlank()) return false
-        val cmd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            "(cmd role add-role-holder --user 0 android.app.role.DIALER $safePkg 2>/dev/null || " +
-                "cmd role add-role-holder android.app.role.DIALER $safePkg 2>/dev/null || " +
-                "telecom set-default-dialer $safePkg 2>/dev/null) && echo OK"
-        } else {
-            "(telecom set-default-dialer $safePkg 2>/dev/null) && echo OK"
+            val restored = applyDefaultDialerViaRoot(context, targetPkg = target, removePkg = ownPkg)
+            return restored to target
         }
-        val res = RootShell.exec(cmd, timeoutMs = 8_000L)
-        return res.ok || res.output.contains("OK")
     }
+
+    private fun applyDefaultDialerViaRoot(context: Context, targetPkg: String, removePkg: String?): Boolean {
+        val safeTarget = sanitizePkg(targetPkg)
+        if (safeTarget.isBlank()) return false
+        val safeRemove = removePkg?.let(::sanitizePkg)?.takeIf { it.isNotBlank() }
+        val wantRelay = safeTarget == context.packageName
+
+        fun matchesDesired(): Boolean = isRelayDefaultDialer(context) == wantDesiredState(wantRelay)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // 1. Primary RoleManager switch
+            RootShell.exec(
+                "cmd role add-role-holder --user 0 android.app.role.DIALER $safeTarget 2>/dev/null || " +
+                    "cmd role add-role-holder android.app.role.DIALER $safeTarget 2>/dev/null",
+                timeoutMs = 5_000L
+            )
+            if (matchesDesired()) return true
+            Thread.sleep(80L)
+            if (matchesDesired()) return true
+
+            // 2. Some ROMs require removing the previous holder before assigning the real Phone app
+            if (!safeRemove.isNullOrBlank()) {
+                RootShell.exec(
+                    "cmd role remove-role-holder --user 0 android.app.role.DIALER $safeRemove 2>/dev/null; " +
+                        "cmd role remove-role-holder android.app.role.DIALER $safeRemove 2>/dev/null; " +
+                        "cmd role add-role-holder --user 0 android.app.role.DIALER $safeTarget 2>/dev/null || " +
+                        "cmd role add-role-holder android.app.role.DIALER $safeTarget 2>/dev/null",
+                    timeoutMs = 5_000L
+                )
+                if (matchesDesired()) return true
+                Thread.sleep(80L)
+                if (matchesDesired()) return true
+            }
+        }
+
+        // 3. Universal TelecomManager CLI fallback
+        RootShell.exec("telecom set-default-dialer $safeTarget 2>/dev/null", timeoutMs = 5_000L)
+        if (matchesDesired()) return true
+        Thread.sleep(100L)
+        return matchesDesired()
+    }
+
+    private fun wantDesiredState(wantRelay: Boolean): Boolean = wantRelay
+
+    private fun sanitizePkg(pkg: String): String = pkg.replace(Regex("[^a-zA-Z0-9._]"), "")
 
     private fun isPackageInstalled(context: Context, pkg: String): Boolean {
         return runCatching {

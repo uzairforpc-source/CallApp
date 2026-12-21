@@ -41,8 +41,6 @@ final class ActorClient: ObservableObject {
     @Published var activeReplyBubble: IncomingReplyBubble? = nil
     var activeThreadKey: String? = nil
 
-    @Published var bluetoothWakeEnabled: Bool = true
-    @Published var bluetoothStatusText: String = "Bluetooth Auto-Wake ready."
     @Published var callKitEnabled: Bool = true
     @Published var keepAliveWhileLocked: Bool = true
     @Published var autoCopyOtp: Bool = true
@@ -79,9 +77,14 @@ final class ActorClient: ObservableObject {
     private var webSocketTask: URLSessionWebSocketTask?
     private let urlSession: URLSession = {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 8
-        cfg.timeoutIntervalForResource = 12
+        // NEVER set a short timeoutIntervalForResource on a WebSocket URLSession — it kills live sockets!
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 60 * 60 * 24 * 7
         cfg.waitsForConnectivity = false
+        cfg.networkServiceType = .responsiveData
+        cfg.multipathServiceType = .none
+        cfg.shouldUseExtendedBackgroundIdleMode = true
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg)
     }()
     private var browser: NWBrowser?
@@ -97,7 +100,6 @@ final class ActorClient: ObservableObject {
     private var durationTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var audioBridge: IosUdpAudioBridge?
-    private let bluetoothWake = BluetoothWakeHelper()
     private let callKit = CallKitManager.shared
     private var activeSessionToken: String?
     private var activeHostAddress: String?
@@ -122,9 +124,19 @@ final class ActorClient: ObservableObject {
     private var lastWifiIp: String = ""
     private var consecutiveHeartbeatFailures: Int = 0
     private var activeAudioBridgePort: UInt16? = nil
+    private var lastFullSyncAt: Date = .distantPast
+    private var smsPersistTask: Task<Void, Never>?
+    private var contactsPersistTask: Task<Void, Never>?
+    private var recentsPersistTask: Task<Void, Never>?
 
     private var replyBubbleDismissTask: Task<Void, Never>?
     private var lastWidgetSnapshot: WidgetMessagesSnapshot? = nil
+    private var seenSmsKeys: Set<String> = []
+    private var seenSmsKeyOrder: [String] = []
+    private var hasEverSyncedSms: Bool = false
+    private var hasSyncedContactsOnce: Bool = false
+    private var pendingManualContactUpdate: Bool = false
+    private var seenSmsPersistTask: Task<Void, Never>?
 
     private let defaults = UserDefaults.standard
     private enum Keys {
@@ -134,10 +146,12 @@ final class ActorClient: ObservableObject {
         static let isBound = "actor_is_bound"
         static let recents = "actor_recents_json"
         static let contacts = "actor_contacts_json"
+        static let contactsSyncedOnce = "actor_contacts_synced_once"
         static let sms = "actor_sms_json"
+        static let seenSmsKeys = "actor_seen_sms_keys"
+        static let hasEverSyncedSms = "actor_has_ever_synced_sms"
         static let simSlot = "actor_selected_sim"
         static let aecEnabled = "actor_aec_enabled"
-        static let btWakeEnabled = "actor_bt_wake_enabled"
         static let callKitEnabled = "actor_callkit_enabled"
         static let keepAliveWhileLocked = "actor_keep_alive_locked"
         static let autoCopyOtp = "actor_auto_copy_otp"
@@ -167,9 +181,6 @@ final class ActorClient: ObservableObject {
         if defaults.object(forKey: Keys.aecEnabled) != nil {
             self.aecEnabled = defaults.bool(forKey: Keys.aecEnabled)
         }
-        if defaults.object(forKey: Keys.btWakeEnabled) != nil {
-            self.bluetoothWakeEnabled = defaults.bool(forKey: Keys.btWakeEnabled)
-        }
         if defaults.object(forKey: Keys.callKitEnabled) != nil {
             self.callKitEnabled = defaults.bool(forKey: Keys.callKitEnabled)
         }
@@ -192,12 +203,40 @@ final class ActorClient: ObservableObject {
            let decoded = try? JSONDecoder().decode([ContactEntry].self, from: raw) {
             self.contacts = decoded
         }
+        self.hasSyncedContactsOnce = defaults.bool(forKey: Keys.contactsSyncedOnce) || !self.contacts.isEmpty
+        if !self.contacts.isEmpty && !defaults.bool(forKey: Keys.contactsSyncedOnce) {
+            defaults.set(true, forKey: Keys.contactsSyncedOnce)
+        }
         if let raw = defaults.data(forKey: Keys.sms),
            let decoded = try? JSONDecoder().decode([SmsMessageEntry].self, from: raw) {
             self.smsMessages = decoded
         }
+        self.hasEverSyncedSms = defaults.bool(forKey: Keys.hasEverSyncedSms)
+        let savedSeen = defaults.stringArray(forKey: Keys.seenSmsKeys) ?? []
+        self.seenSmsKeyOrder = savedSeen
+        self.seenSmsKeys = Set(savedSeen)
+        // Upgrade safety: seed seen keys from existing history so old messages never flood notifications
+        if !self.hasEverSyncedSms && !self.smsMessages.isEmpty {
+            for msg in self.smsMessages {
+                let keys = Self.smsSeenLookupKeys(for: msg)
+                if self.seenSmsKeys.insert(keys.id).inserted {
+                    self.seenSmsKeyOrder.append(keys.id)
+                }
+                if self.seenSmsKeys.insert(keys.bucket).inserted {
+                    self.seenSmsKeyOrder.append(keys.bucket)
+                }
+            }
+            if self.seenSmsKeyOrder.count > 4000 {
+                let dropped = self.seenSmsKeyOrder.count - 4000
+                self.seenSmsKeyOrder.removeFirst(dropped)
+                self.seenSmsKeys = Set(self.seenSmsKeyOrder)
+            }
+            self.hasEverSyncedSms = true
+            defaults.set(true, forKey: Keys.hasEverSyncedSms)
+            defaults.set(self.seenSmsKeyOrder, forKey: Keys.seenSmsKeys)
+        }
 
-        configureNotificationsAndBluetooth()
+        configureNotifications()
         startNetworkPathMonitor()
         startDiscovery()
     }
@@ -220,7 +259,7 @@ final class ActorClient: ObservableObject {
         }
     }
 
-    private func configureNotificationsAndBluetooth() {
+    private func configureNotifications() {
         let helper = NotificationHelper.shared
         helper.configure()
         helper.onAnswerFromNotification = { [weak self] in
@@ -245,24 +284,6 @@ final class ActorClient: ObservableObject {
             Task { @MainActor in self?.requestedTab = 0 }
         }
 
-        bluetoothWake.onStatusChanged = { [weak self] status in
-            Task { @MainActor in self?.bluetoothStatusText = status }
-        }
-        bluetoothWake.onPeerSpotted = { [weak self] in
-            Task { @MainActor in
-                guard let self, self.isBound, self.connectionState != .connected, !self.isManualUnpair else { return }
-                self.startDiscovery()
-            }
-        }
-        bluetoothWake.onHotspotSignalDetected = { [weak self] hint in
-            Task { @MainActor in
-                guard let self, self.isBound, self.connectionState != .connected, !self.isManualUnpair else { return }
-                self.statusDetail = "Actual phone opened Hotspot (\(hint)) — join it to reconnect."
-                self.errorBanner = "Actual phone opened Hotspot \"\(hint)\". Join it in iPhone Wi-Fi Settings (enable Auto-Join once) to reconnect."
-                NotificationHelper.shared.notifyHotspotSignal(ssid: hint)
-                self.startDiscovery()
-            }
-        }
         callKit.onAnswerCall = { [weak self] _ in
             guard let self else { return }
             self.answerIncomingCall(fromCallKit: true)
@@ -293,9 +314,6 @@ final class ActorClient: ObservableObject {
             }
         }
 
-        if isBound && bluetoothWakeEnabled {
-            bluetoothWake.start()
-        }
         BackgroundKeepAlive.shared.setEnabled(isBound && keepAliveWhileLocked)
         syncAppBadge()
     }
@@ -303,8 +321,11 @@ final class ActorClient: ObservableObject {
     func handleAppBecameActive() {
         syncAppBadge()
         guard isBound else { return }
-        if connectionState == .connected {
-            syncAllDataSilently()
+        if connectionState == .connected && isSocketAlive {
+            // Only re-sync when stale; live Android observers push changes immediately
+            if Date().timeIntervalSince(lastFullSyncAt) > 60 {
+                syncAllDataSilently()
+            }
         } else if !isManualUnpair {
             startDiscovery()
         }
@@ -454,16 +475,6 @@ final class ActorClient: ObservableObject {
         NotificationHelper.shared.requestAuthorization()
     }
 
-    func toggleBluetoothWake(_ enabled: Bool) {
-        bluetoothWakeEnabled = enabled
-        defaults.set(enabled, forKey: Keys.btWakeEnabled)
-        if enabled && isBound {
-            bluetoothWake.start()
-        } else {
-            bluetoothWake.stop()
-        }
-    }
-
     func toggleCallKit(_ enabled: Bool) {
         callKitEnabled = enabled
         defaults.set(enabled, forKey: Keys.callKitEnabled)
@@ -503,7 +514,6 @@ final class ActorClient: ObservableObject {
         autoSyncTask?.cancel()
         durationTask?.cancel()
         reconnectTask?.cancel()
-        bluetoothWake.stop()
         BackgroundKeepAlive.shared.setEnabled(false)
         callKit.reportCallEnded(reason: .remoteEnded)
         NotificationHelper.shared.stopRingtone()
@@ -679,22 +689,29 @@ final class ActorClient: ObservableObject {
 
     func importFromActualPhone() {
         guard connectionState == .connected else {
-            contactStatusMessage = "Connect to your Actual phone first to import its contacts."
+            contactStatusMessage = "Connect to your Actual phone first to update contacts."
             return
         }
-        contactStatusMessage = "Requesting contacts from Actual phone..."
+        pendingManualContactUpdate = true
+        contactStatusMessage = "Checking Actual phone for new contacts..."
         sendEnvelope(SignalingEnvelope(type: "SYNC_CONTACTS", deviceId: deviceId))
     }
 
-    private func mergeContacts(_ incoming: [ContactEntry]) {
+    @discardableResult
+    private func mergeContacts(_ incoming: [ContactEntry], onlyAddNew: Bool = false) -> Int {
         var byKey: [String: ContactEntry] = [:]
         for existing in contacts {
             let key = Self.phoneMatchKey(existing.phone)
             if !key.isEmpty { byKey[key] = existing }
         }
+        var addedCount = 0
         for item in incoming {
             let key = Self.phoneMatchKey(item.phone)
-            if !key.isEmpty {
+            guard !key.isEmpty else { continue }
+            if byKey[key] == nil {
+                byKey[key] = item
+                addedCount += 1
+            } else if !onlyAddNew {
                 byKey[key] = item
             }
         }
@@ -702,16 +719,24 @@ final class ActorClient: ObservableObject {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         contacts = sorted
-        if let encoded = try? JSONEncoder().encode(contacts) {
-            defaults.set(encoded, forKey: Keys.contacts)
+        contactsPersistTask?.cancel()
+        let snapshot = sorted
+        contactsPersistTask = Task.detached(priority: .utility) {
+            if let encoded = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(encoded, forKey: Keys.contacts)
+            }
         }
+        return addedCount
     }
 
     // MARK: - Synced SMS Messages (Full History, Sent & Received, Retry)
 
     func syncAllDataSilently() {
-        guard connectionState == .connected else { return }
-        sendEnvelope(SignalingEnvelope(type: "SYNC_CONTACTS", deviceId: deviceId))
+        guard connectionState == .connected && isSocketAlive else { return }
+        lastFullSyncAt = Date()
+        if !hasSyncedContactsOnce {
+            sendEnvelope(SignalingEnvelope(type: "SYNC_CONTACTS", deviceId: deviceId))
+        }
         sendEnvelope(SignalingEnvelope(type: "SYNC_SMS", deviceId: deviceId))
         sendEnvelope(SignalingEnvelope(type: "SYNC_CALL_LOG", deviceId: deviceId))
     }
@@ -778,7 +803,7 @@ final class ActorClient: ObservableObject {
         sendSms(to: entry.address, body: entry.body, simSlot: entry.simSlot, existingRequestId: entry.requestId ?? entry.id.replacingOccurrences(of: "out-", with: ""))
     }
 
-    private static func smsFingerprintMatches(_ a: SmsMessageEntry, _ b: SmsMessageEntry) -> Bool {
+    nonisolated private static func smsFingerprintMatches(_ a: SmsMessageEntry, _ b: SmsMessageEntry) -> Bool {
         guard a.direction == b.direction else { return false }
         let keyA = phoneMatchKey(a.address)
         let keyB = phoneMatchKey(b.address)
@@ -792,8 +817,64 @@ final class ActorClient: ObservableObject {
         return abs(a.timestamp - b.timestamp) < 120_000
     }
 
-    private static func isCanonicalSmsId(_ id: String) -> Bool {
+    nonisolated private static func smsBucketKey(_ entry: SmsMessageEntry) -> String {
+        let key = phoneMatchKey(entry.address)
+        let addrKey = key.isEmpty ? entry.address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : key
+        let bodyKey = entry.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(entry.direction)|\(addrKey)|\(bodyKey)"
+    }
+
+    nonisolated private static func isCanonicalSmsId(_ id: String) -> Bool {
         id.hasPrefix("sms-")
+    }
+
+    nonisolated private static func smsTimeBucket(_ timestamp: Int64) -> Int64 {
+        timestamp / 120_000
+    }
+
+    nonisolated private static func smsSeenLookupKeys(for entry: SmsMessageEntry) -> (id: String, bucket: String, prevBucket: String, nextBucket: String) {
+        let bKey = smsBucketKey(entry)
+        let tb = smsTimeBucket(entry.timestamp)
+        return (entry.id, "\(bKey)|\(tb)", "\(bKey)|\(tb - 1)", "\(bKey)|\(tb + 1)")
+    }
+
+    nonisolated private static func isSmsSeen(_ entry: SmsMessageEntry, in seenSet: Set<String>) -> Bool {
+        let keys = smsSeenLookupKeys(for: entry)
+        return seenSet.contains(keys.id) ||
+            seenSet.contains(keys.bucket) ||
+            seenSet.contains(keys.prevBucket) ||
+            seenSet.contains(keys.nextBucket)
+    }
+
+    private func recordSeenSms(_ entry: SmsMessageEntry) {
+        let keys = Self.smsSeenLookupKeys(for: entry)
+        var changed = false
+        if seenSmsKeys.insert(keys.id).inserted {
+            seenSmsKeyOrder.append(keys.id)
+            changed = true
+        }
+        if seenSmsKeys.insert(keys.bucket).inserted {
+            seenSmsKeyOrder.append(keys.bucket)
+            changed = true
+        }
+        if seenSmsKeyOrder.count > 4000 {
+            seenSmsKeyOrder.removeFirst(seenSmsKeyOrder.count - 4000)
+            seenSmsKeys = Set(seenSmsKeyOrder)
+            changed = true
+        }
+        if changed {
+            persistSeenSmsKeys()
+        }
+    }
+
+    private func persistSeenSmsKeys() {
+        let snapshot = seenSmsKeyOrder
+        seenSmsPersistTask?.cancel()
+        seenSmsPersistTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            UserDefaults.standard.set(snapshot, forKey: Keys.seenSmsKeys)
+        }
     }
 
     @discardableResult
@@ -821,35 +902,205 @@ final class ActorClient: ObservableObject {
     }
 
     private func mergeSmsHistory(_ incoming: [SmsMessageEntry]) {
-        var merged: [SmsMessageEntry] = []
-        // First insert all canonical incoming DB rows
-        for item in incoming {
-            if let idx = merged.firstIndex(where: { $0.id == item.id || Self.smsFingerprintMatches($0, item) }) {
-                if Self.isCanonicalSmsId(item.id) || !Self.isCanonicalSmsId(merged[idx].id) {
-                    merged[idx] = item
+        // O(N) hash-bucketed merge keeps UI completely fluent even with 1500+ messages
+        let current = smsMessages
+        let wasEverSynced = hasEverSyncedSms
+        let seenSetSnapshot = seenSmsKeys
+        let seenOrderSnapshot = seenSmsKeyOrder
+        Task.detached(priority: .utility) { [weak self] in
+            var merged: [SmsMessageEntry] = []
+            merged.reserveCapacity(incoming.count + current.count / 4)
+            var indexById: [String: Int] = [:]
+            var buckets: [String: [Int]] = [:]
+
+            // Pre-index existing messages to detect truly missed incoming texts (even if read on Android)
+            var existingIds: Set<String> = []
+            var existingBuckets: [String: [Int64]] = [:]
+            for existing in current {
+                existingIds.insert(existing.id)
+                let bKey = Self.smsBucketKey(existing)
+                existingBuckets[bKey, default: []].append(existing.timestamp)
+            }
+
+            var updatedSeenSet = seenSetSnapshot
+            var updatedSeenOrder = seenOrderSnapshot
+            var missedIncoming: [SmsMessageEntry] = []
+
+            func markSeen(_ item: SmsMessageEntry) {
+                let keys = Self.smsSeenLookupKeys(for: item)
+                if updatedSeenSet.insert(keys.id).inserted {
+                    updatedSeenOrder.append(keys.id)
                 }
-            } else {
+                if updatedSeenSet.insert(keys.bucket).inserted {
+                    updatedSeenOrder.append(keys.bucket)
+                }
+            }
+
+            for item in incoming {
+                if wasEverSynced && item.direction == "in" && !Self.isSmsSeen(item, in: updatedSeenSet) {
+                    let bKey = Self.smsBucketKey(item)
+                    let alreadyLocal = existingIds.contains(item.id) ||
+                        (existingBuckets[bKey]?.contains(where: { abs($0 - item.timestamp) < 120_000 }) == true)
+                    if !alreadyLocal {
+                        missedIncoming.append(item)
+                    }
+                }
+                markSeen(item)
+            }
+            for existing in current {
+                markSeen(existing)
+            }
+            if updatedSeenOrder.count > 4000 {
+                updatedSeenOrder.removeFirst(updatedSeenOrder.count - 4000)
+                updatedSeenSet = Set(updatedSeenOrder)
+            }
+
+            func insertOrUpdate(_ item: SmsMessageEntry, preserveFailed: Bool) {
+                if let existingIdx = indexById[item.id] {
+                    if !preserveFailed {
+                        if Self.isCanonicalSmsId(item.id) || !Self.isCanonicalSmsId(merged[existingIdx].id) {
+                            merged[existingIdx] = item
+                        }
+                    } else if item.status == "failed" && merged[existingIdx].status == "sending" {
+                        merged[existingIdx] = item
+                    }
+                    return
+                }
+                let bKey = Self.smsBucketKey(item)
+                if let candidateIndices = buckets[bKey] {
+                    for idx in candidateIndices {
+                        if abs(merged[idx].timestamp - item.timestamp) < 120_000 {
+                            if !preserveFailed {
+                                if Self.isCanonicalSmsId(item.id) || !Self.isCanonicalSmsId(merged[idx].id) {
+                                    indexById.removeValue(forKey: merged[idx].id)
+                                    merged[idx] = item
+                                    indexById[item.id] = idx
+                                }
+                            } else if item.status == "failed" && merged[idx].status == "sending" {
+                                indexById.removeValue(forKey: merged[idx].id)
+                                merged[idx] = item
+                                indexById[item.id] = idx
+                            }
+                            return
+                        }
+                    }
+                }
+                let newIdx = merged.count
                 merged.append(item)
+                indexById[item.id] = newIdx
+                buckets[bKey, default: []].append(newIdx)
             }
-        }
-        // Preserve existing rows only if not already represented by a canonical DB row
-        for existing in smsMessages {
-            if let idx = merged.firstIndex(where: { $0.id == existing.id || Self.smsFingerprintMatches($0, existing) }) {
-                if existing.status == "failed" && merged[idx].status == "sending" {
-                    merged[idx] = existing
+
+            for item in incoming {
+                insertOrUpdate(item, preserveFailed: false)
+            }
+            for existing in current {
+                insertOrUpdate(existing, preserveFailed: true)
+            }
+            merged.sort { $0.timestamp < $1.timestamp }
+            missedIncoming.sort { $0.timestamp < $1.timestamp }
+            let trimmed = Array(merged.suffix(1500))
+            if let encoded = try? JSONEncoder().encode(trimmed) {
+                UserDefaults.standard.set(encoded, forKey: Keys.sms)
+            }
+            UserDefaults.standard.set(true, forKey: Keys.hasEverSyncedSms)
+            UserDefaults.standard.set(updatedSeenOrder, forKey: Keys.seenSmsKeys)
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                let oldIds = Set(current.map(\.id))
+                let arrivedDuringMerge = self.smsMessages.filter { !oldIds.contains($0.id) }
+                self.seenSmsKeys = updatedSeenSet
+                self.seenSmsKeyOrder = updatedSeenOrder
+                self.hasEverSyncedSms = true
+                self.smsMessages = trimmed
+                for live in arrivedDuringMerge {
+                    _ = self.upsertSms(live)
+                    self.recordSeenSms(live)
                 }
-            } else {
-                merged.append(existing)
+
+                // Alert & mark unread for any messages received while iPhone was disconnected
+                // (even if those messages were already read on Android).
+                if !missedIncoming.isEmpty {
+                    let newlyMissed = missedIncoming.filter { missed in
+                        !arrivedDuringMerge.contains(where: { Self.smsFingerprintMatches($0, missed) })
+                    }
+                    if !newlyMissed.isEmpty {
+                        self.unreadMessagesCount += newlyMissed.count
+                        var newestOtp: DetectedOtp? = nil
+                        for msg in newlyMissed.reversed() {
+                            if let code = OtpExtractor.extractCode(from: msg.body, sender: msg.address) {
+                                let brand = OtpExtractor.brandName(for: msg.address, body: msg.body)
+                                let otp = DetectedOtp(
+                                    id: "otp-\(msg.timestamp)-\(code)",
+                                    code: code,
+                                    brand: brand,
+                                    sender: msg.address,
+                                    timestamp: msg.timestamp,
+                                    copiedAutomatically: self.autoCopyOtp
+                                )
+                                if newestOtp == nil {
+                                    newestOtp = otp
+                                    if self.autoCopyOtp {
+                                        UIPasteboard.general.string = code
+                                    }
+                                    self.latestOtp = otp
+                                }
+                            }
+                        }
+                        self.syncAppBadge()
+                        let badge = self.currentBadgeCount
+                        let notifyBatch: [SmsMessageEntry]
+                        if newlyMissed.count > 5 {
+                            notifyBatch = Array(newlyMissed.suffix(4))
+                            if let latest = newlyMissed.last {
+                                let latestSender = self.contactName(for: latest.address) ?? latest.address
+                                NotificationHelper.shared.notifyMissedSmsSummary(
+                                    count: newlyMissed.count,
+                                    latestSender: latestSender,
+                                    badgeCount: badge
+                                )
+                            }
+                        } else {
+                            notifyBatch = newlyMissed
+                        }
+                        for msg in notifyBatch {
+                            let senderDisplay = self.contactName(for: msg.address) ?? msg.address
+                            let msgOtp: DetectedOtp? = OtpExtractor.extractCode(from: msg.body, sender: msg.address).map { code in
+                                DetectedOtp(
+                                    id: "otp-\(msg.timestamp)-\(code)",
+                                    code: code,
+                                    brand: OtpExtractor.brandName(for: msg.address, body: msg.body),
+                                    sender: msg.address,
+                                    timestamp: msg.timestamp,
+                                    copiedAutomatically: self.autoCopyOtp
+                                )
+                            }
+                            NotificationHelper.shared.notifySms(
+                                senderDisplay: senderDisplay,
+                                senderAddress: msg.address,
+                                body: msg.body,
+                                simSlot: msg.simSlot,
+                                badgeCount: badge,
+                                otp: msgOtp
+                            )
+                        }
+                    }
+                }
+                self.syncWidgetSnapshot()
             }
         }
-        smsMessages = merged.sorted { $0.timestamp < $1.timestamp }
-        persistSms()
     }
 
     private func persistSms() {
         let trimmed = Array(smsMessages.suffix(1500))
-        if let encoded = try? JSONEncoder().encode(trimmed) {
-            defaults.set(encoded, forKey: Keys.sms)
+        smsPersistTask?.cancel()
+        smsPersistTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            if let encoded = try? JSONEncoder().encode(trimmed) {
+                UserDefaults.standard.set(encoded, forKey: Keys.sms)
+            }
         }
         syncWidgetSnapshot()
     }
@@ -1040,9 +1291,18 @@ final class ActorClient: ObservableObject {
         }
         let priorityCandidates = unique.sorted { rank($0) < rank($1) }
 
+        // Give a direct saved-IP or UDP beacon attempt a brief head start so we don't flood Wi-Fi
+        let hasDirectConnect = await MainActor.run { self.connectionState == .connecting }
+        if hasDirectConnect {
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard !Task.isCancelled else { return }
+            let alreadyConnected = await MainActor.run { self.connectionState == .connected && self.isSocketAlive }
+            if alreadyConnected { return }
+        }
+
         await withTaskGroup(of: String?.self) { group in
             var index = 0
-            let batchSize = 40
+            let batchSize = 20
             while index < priorityCandidates.count && !Task.isCancelled {
                 if await MainActor.run(body: { self.connectionState == .connected && self.isSocketAlive }) {
                     group.cancelAll()
@@ -1052,7 +1312,7 @@ final class ActorClient: ObservableObject {
                 index += batchSize
                 for ip in slice {
                     group.addTask {
-                        let reachable = await Self.tcpProbe(ip: ip, port: ActorConstants.wsPort, timeoutMs: 320)
+                        let reachable = await Self.tcpProbe(ip: ip, port: ActorConstants.wsPort, timeoutMs: 220)
                         return reachable ? ip : nil
                     }
                 }
@@ -1158,6 +1418,8 @@ final class ActorClient: ObservableObject {
         }
 
         let task = urlSession.webSocketTask(with: url)
+        // Allow up to 16 MB JSON payloads (default 1 MB drops large SMS/Contacts syncs and causes disconnect loops!)
+        task.maximumMessageSize = 16 * 1024 * 1024
         self.webSocketTask = task
         task.resume()
 
@@ -1273,17 +1535,18 @@ final class ActorClient: ObservableObject {
             startAutoSyncLoop()
             NotificationHelper.shared.requestAuthorization()
             ensureMicrophonePermission()
-            if bluetoothWakeEnabled {
-                bluetoothWake.start()
-            }
             BackgroundKeepAlive.shared.setEnabled(keepAliveWhileLocked)
             if pendingHangupOnReconnect {
                 let reqId = pendingHangupRequestId
                 sendEnvelope(SignalingEnvelope(type: "HANGUP", deviceId: deviceId, requestId: reqId, reason: "delayed_hangup"))
                 clearPendingHangup()
             }
-            // Automatically sync all contacts, SMS history, and call log on connect
-            syncAllDataSilently()
+            // Only pull contacts automatically on the very first sync; future updates are triggered from Settings.
+            if !hasSyncedContactsOnce {
+                sendEnvelope(SignalingEnvelope(type: "SYNC_CONTACTS", deviceId: deviceId))
+            }
+            // Android automatically streams CALL_LOG_DATA and SMS_HISTORY right after AUTH_OK.
+            lastFullSyncAt = Date()
 
         case "AUTH_ERROR":
             pendingPasscode = nil
@@ -1387,6 +1650,9 @@ final class ActorClient: ObservableObject {
                 if callDirection == "out" {
                     callKit.reportOutgoingCallConnected()
                 }
+                startAudioBridgeIfNeeded(udpPort: ActorConstants.udpPort, forceRestart: false)
+                audioBridge?.ensureEngineRunning(speakerOn: speakerOn)
+                audioBridge?.setMuted(muted)
                 startCallTimer()
             } else if nextState == .idle || nextState == .ended || nextState == .failed {
                 clearPendingHangup()
@@ -1498,9 +1764,21 @@ final class ActorClient: ObservableObject {
             audioStatusNote = nil
 
         case "CONTACTS_DATA":
+            guard !hasSyncedContactsOnce || pendingManualContactUpdate else { break }
             let incoming = env.contacts ?? []
-            mergeContacts(incoming)
-            contactStatusMessage = "Synced \(incoming.count) contacts from Actual phone."
+            let onlyAddNew = hasSyncedContactsOnce
+            let added = mergeContacts(incoming, onlyAddNew: onlyAddNew)
+            let isFirstSync = !hasSyncedContactsOnce
+            hasSyncedContactsOnce = true
+            pendingManualContactUpdate = false
+            defaults.set(true, forKey: Keys.contactsSyncedOnce)
+            if isFirstSync {
+                contactStatusMessage = "Saved \(contacts.count) contacts from Actual phone."
+            } else if added > 0 {
+                contactStatusMessage = "Added \(added) new contacts (\(contacts.count) total)."
+            } else {
+                contactStatusMessage = "Contacts are up to date (\(contacts.count) total)."
+            }
 
         case "SMS_HISTORY":
             mergeSmsHistory(env.messages ?? [])
@@ -1508,9 +1786,14 @@ final class ActorClient: ObservableObject {
         case "CALL_LOG_DATA":
             let incoming = env.callLogs ?? []
             if !incoming.isEmpty {
-                recents = incoming.sorted { ($0.timestampMs ?? 0) > ($1.timestampMs ?? 0) }
-                if let encoded = try? JSONEncoder().encode(Array(recents.prefix(500))) {
-                    defaults.set(encoded, forKey: Keys.recents)
+                let sorted = incoming.sorted { ($0.timestampMs ?? 0) > ($1.timestampMs ?? 0) }
+                recents = sorted
+                let toSave = Array(sorted.prefix(500))
+                recentsPersistTask?.cancel()
+                recentsPersistTask = Task.detached(priority: .utility) {
+                    if let encoded = try? JSONEncoder().encode(toSave) {
+                        UserDefaults.standard.set(encoded, forKey: Keys.recents)
+                    }
                 }
             }
 
@@ -1533,17 +1816,17 @@ final class ActorClient: ObservableObject {
             let body = env.preview ?? env.body ?? ""
             let ts = env.timestamp ?? Int64(Date().timeIntervalSince1970 * 1000)
             let slot = env.simSlot ?? selectedSimSlot
-            let isNew = upsertSms(
-                SmsMessageEntry(
-                    id: "in-\(ts)-\(from)",
-                    address: from,
-                    body: body,
-                    direction: "in",
-                    timestamp: ts,
-                    simSlot: slot,
-                    status: "sent"
-                )
+            let incomingEntry = SmsMessageEntry(
+                id: "in-\(ts)-\(from)",
+                address: from,
+                body: body,
+                direction: "in",
+                timestamp: ts,
+                simSlot: slot,
+                status: "sent"
             )
+            let isNew = upsertSms(incomingEntry)
+            recordSeenSms(incomingEntry)
             if isNew {
                 var detectedOtp: DetectedOtp? = nil
                 if let code = OtpExtractor.extractCode(from: body, sender: from) {
@@ -1667,7 +1950,7 @@ final class ActorClient: ObservableObject {
         connectionState = .reconnecting
         statusDetail = "Reconnecting to Actual phone..."
         reconnectAttempt += 1
-        let backoffs: [Double] = [0.3, 0.7, 1.2, 2.0, 3.0]
+        let backoffs: [Double] = [0.25, 0.6, 1.0, 1.8, 2.5]
         let delaySec = backoffs[min(max(0, reconnectAttempt - 1), backoffs.count - 1)]
         reconnectTask?.cancel()
         reconnectTask = Task {
@@ -1675,8 +1958,8 @@ final class ActorClient: ObservableObject {
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 if self.isBound && !self.isManualUnpair && !(self.connectionState == .connected && self.isSocketAlive) {
-                    // Rediscover across UDP beacon + Bonjour + fast subnet scan whenever a socket fails
-                    if self.reconnectAttempt == 1 && !hostAddress.isEmpty && self.failedHostCooldown[hostAddress] == nil {
+                    // On first retry, immediately re-try the last working IP before doing a full subnet scan
+                    if self.reconnectAttempt == 1 && !hostAddress.isEmpty {
                         self.connectWebSocket(address: hostAddress, pin: nil, token: token)
                     } else {
                         self.startDiscovery()
@@ -1745,7 +2028,23 @@ final class ActorClient: ObservableObject {
         let targetHost = activeHostAddress ?? discoveredHostIp ?? ""
         errorBanner = nil
 
-        // Only open the Call Interface screen AFTER the DIAL command actually succeeds on a live socket
+        // Optimistic instant response on a live Wi-Fi socket; rolls back immediately if send fails
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        activeNumber = cleaned
+        activeRequestId = reqId
+        callDirection = "out"
+        callStartedAt = Date()
+        callDurationSec = 0
+        callState = .dialing
+        BackgroundKeepAlive.shared.pauseForCall()
+        if callKitEnabled {
+            callKit.reportOutgoingCallConnecting(
+                handle: cleaned,
+                displayName: contactName(for: cleaned) ?? cleaned
+            )
+        }
+        startAudioBridgeIfNeeded(udpPort: ActorConstants.udpPort, forceRestart: false)
+
         sendEnvelope(
             SignalingEnvelope(
                 type: "DIAL",
@@ -1755,31 +2054,22 @@ final class ActorClient: ObservableObject {
                 requestId: reqId
             )
         ) { [weak self] error in
-            Task { @MainActor in
-                guard let self else { return }
-                if error != nil || !self.isSocketAlive || self.connectionState != .connected {
-                    self.errorBanner = "Connection lost — call not started."
-                    if error != nil {
-                        self.handleSocketClosed(hostAddress: targetHost, task: task)
+            if let error {
+                Task { @MainActor in
+                    guard let self else { return }
+                    if self.activeRequestId == reqId {
+                        self.callKit.reportCallEnded(reason: .failed)
+                        self.audioBridge?.stop()
+                        self.audioBridge = nil
+                        self.activeAudioBridgePort = nil
+                        self.callState = .idle
+                        self.activeRequestId = nil
+                        self.activeNumber = ""
                     }
-                    return
+                    self.errorBanner = "Connection lost — call not started."
+                    self.handleSocketClosed(hostAddress: targetHost, task: task)
+                    _ = error
                 }
-                guard self.callState == .idle, !self.pendingHangupOnReconnect else { return }
-                self.activeNumber = cleaned
-                self.activeRequestId = reqId
-                self.callDirection = "out"
-                self.callStartedAt = Date()
-                self.callDurationSec = 0
-                self.callState = .dialing
-                BackgroundKeepAlive.shared.pauseForCall()
-                if self.callKitEnabled {
-                    self.callKit.reportOutgoingCallConnecting(
-                        handle: cleaned,
-                        displayName: self.contactName(for: cleaned) ?? cleaned
-                    )
-                }
-                // Pre-start UDP audio bridge immediately so early carrier voice/ads/ringback play on iPhone
-                self.startAudioBridgeIfNeeded(udpPort: ActorConstants.udpPort, forceRestart: false)
             }
         }
     }
@@ -2030,7 +2320,6 @@ final class ActorClient: ObservableObject {
 
     func unpairPhones() {
         isManualUnpair = true
-        bluetoothWake.stop()
         BackgroundKeepAlive.shared.setEnabled(false)
         callKit.reportCallEnded(reason: .remoteEnded)
         reconnectTask?.cancel()
@@ -2059,11 +2348,13 @@ final class ActorClient: ObservableObject {
     private func startAutoSyncLoop() {
         autoSyncTask?.cancel()
         autoSyncTask = Task {
+            // Android pushes SMS/call-log changes in real time; keep only a gentle 5-min safety sync
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 45_000_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    if self.connectionState == .connected && self.isSocketAlive {
+                    if self.connectionState == .connected && self.isSocketAlive && self.callState == .idle {
+                        self.lastFullSyncAt = Date()
                         self.sendEnvelope(SignalingEnvelope(type: "SYNC_SMS", deviceId: self.deviceId))
                         self.sendEnvelope(SignalingEnvelope(type: "SYNC_CALL_LOG", deviceId: self.deviceId))
                     }
@@ -2074,6 +2365,16 @@ final class ActorClient: ObservableObject {
 
     private func sendHeartbeatProbe() {
         guard isSocketAlive, let activeTask = webSocketTask, activeTask.state == .running else { return }
+        activeTask.sendPing { [weak self] error in
+            guard let self else { return }
+            Task { @MainActor in
+                guard self.webSocketTask === activeTask else { return }
+                if error == nil {
+                    self.lastServerResponseAt = Date()
+                    self.consecutiveHeartbeatFailures = 0
+                }
+            }
+        }
         sendEnvelope(
             SignalingEnvelope(
                 type: "HEARTBEAT",
@@ -2087,7 +2388,7 @@ final class ActorClient: ObservableObject {
                 guard self.webSocketTask === activeTask else { return }
                 if error != nil {
                     self.consecutiveHeartbeatFailures += 1
-                    if self.consecutiveHeartbeatFailures >= 2 {
+                    if self.consecutiveHeartbeatFailures >= 3 {
                         self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
                     }
                 } else {
@@ -2102,13 +2403,24 @@ final class ActorClient: ObservableObject {
         heartbeatTask = Task {
             var seq: Int64 = 1
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard self.isSocketAlive, let activeTask = self.webSocketTask else { return }
-                    if Date().timeIntervalSince(self.lastServerResponseAt) > 25.0 {
+                    if Date().timeIntervalSince(self.lastServerResponseAt) > 22.0 {
                         self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
                         return
+                    }
+                    // Native RFC 6455 ping keeps Wi-Fi/Hotspot TCP alive at OS level
+                    activeTask.sendPing { [weak self] error in
+                        guard let self else { return }
+                        Task { @MainActor in
+                            guard self.webSocketTask === activeTask else { return }
+                            if error == nil {
+                                self.lastServerResponseAt = Date()
+                                self.consecutiveHeartbeatFailures = 0
+                            }
+                        }
                     }
                     self.sendEnvelope(
                         SignalingEnvelope(
@@ -2123,7 +2435,7 @@ final class ActorClient: ObservableObject {
                             guard self.webSocketTask === activeTask else { return }
                             if error != nil {
                                 self.consecutiveHeartbeatFailures += 1
-                                if self.consecutiveHeartbeatFailures >= 2 {
+                                if self.consecutiveHeartbeatFailures >= 3 {
                                     self.handleSocketClosed(hostAddress: self.activeHostAddress ?? "", task: activeTask)
                                 }
                             } else {
@@ -2417,9 +2729,9 @@ final class PcmJitterRingBuffer: @unchecked Sendable {
     private var lastSeq: UInt32 = 0
 
     init(
-        capacity: Int = ActorConstants.samplesPerFrame * 24,      // 480ms ring
-        targetPrebuffer: Int = ActorConstants.samplesPerFrame * 4, // 80ms smooth cushion
-        maxBuffered: Int = ActorConstants.samplesPerFrame * 14     // 280ms latency cap
+        capacity: Int = ActorConstants.samplesPerFrame * 20,      // 400ms ring
+        targetPrebuffer: Int = ActorConstants.samplesPerFrame * 3, // 60ms snappy Wi-Fi cushion
+        maxBuffered: Int = ActorConstants.samplesPerFrame * 10     // 200ms latency cap
     ) {
         self.capacity = capacity
         self.targetPrebuffer = targetPrebuffer
@@ -2575,7 +2887,7 @@ final class PcmMicResampler {
         initialized = false
     }
 
-    func convertTo16kHzInt16Data(_ buffer: AVAudioPCMBuffer) -> Data? {
+    func convertTo16kHzInt16Data(_ buffer: AVAudioPCMBuffer) -> (data: Data, peakAbs: Float)? {
         let frameCount = Int(buffer.frameLength)
         let format = buffer.format
         let srcRate = format.sampleRate
@@ -2644,13 +2956,27 @@ final class PcmMicResampler {
 
         var pos = phase
         let maxPos = Double(frameCount)
+        var peakAbs: Float = 0
+        let micGain: Float = 1.35
         while pos < maxPos {
             let idx = Int(floor(pos))
             let frac = Float(pos - Double(idx))
             let s0: Float = idx <= 0 ? prevSample : mono[idx - 1]
             let s1: Float = idx < frameCount ? mono[idx] : mono[frameCount - 1]
-            let interp = s0 + (s1 - s0) * frac
-            let clamped = max(-1.0, min(1.0, interp))
+            let raw = s0 + (s1 - s0) * frac
+            let absRaw = raw < 0 ? -raw : raw
+            if absRaw > peakAbs { peakAbs = absRaw }
+            // Gentle gain + soft knee limiter so quiet earpiece mics sound full without clipping
+            let boosted = raw * micGain
+            let limited: Float
+            if boosted > 0.85 {
+                limited = 0.85 + 0.15 * Float(tanh(Double((boosted - 0.85) / 0.15)))
+            } else if boosted < -0.85 {
+                limited = -0.85 + 0.15 * Float(tanh(Double((boosted + 0.85) / 0.15)))
+            } else {
+                limited = boosted
+            }
+            let clamped = max(-1.0, min(1.0, limited))
             let intVal = Int16(clamped * 32767.0)
             let bits = UInt16(bitPattern: intVal)
             outBytes.append(UInt8(bits & 0xFF))
@@ -2660,7 +2986,7 @@ final class PcmMicResampler {
 
         phase = pos - maxPos
         prevSample = mono[frameCount - 1]
-        return outBytes.isEmpty ? nil : Data(outBytes)
+        return outBytes.isEmpty ? nil : (Data(outBytes), peakAbs)
     }
 }
 
@@ -2686,11 +3012,13 @@ final class IosUdpAudioBridge {
     private var micTapInstalled = false
     private var firstPacketReported = false
     private var txMicCallbacks: Int = 0
+    private var txNonZeroBuffers: Int = 0
     private var micHealthAttempts: Int = 0
     private var micHealthTimer: DispatchSourceTimer?
     private var txResidualBuffer = Data()
     private var observers: [NSObjectProtocol] = []
     private let stateLock = UnfairLock()
+    private let audioQueue = DispatchQueue(label: "com.trrn.relay.audio", qos: .userInteractive)
     private let onFirstPacketReceived: (() -> Void)?
     private let onAudioWarning: ((String) -> Void)?
 
@@ -2710,16 +3038,19 @@ final class IosUdpAudioBridge {
         self.cipher = UdpAudioCipher(authToken: sessionToken)
         self.isMuted = muted
         self.isAecEnabled = aecEnabled
-        self.useNodeVoiceProcessing = aecEnabled
+        // Rely on AVAudioSession mode .voiceChat for hardware AEC instead of double-enabling
+        // inputNode.setVoiceProcessingEnabled(true), which stalls CallKit mic capture on iOS 16-18.
+        self.useNodeVoiceProcessing = false
         self.isSpeakerOn = speakerOn
         self.onFirstPacketReceived = onFirstPacketReceived
         self.onAudioWarning = onAudioWarning
-        configureAudioSession(speakerOn: speakerOn)
     }
 
     private static func makeConnection(hostIp: String, port: UInt16, bindLocalPort: Bool) -> NWConnection {
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
+        // Prioritize Wi-Fi WMM AC_VO voice queue for lowest call latency
+        params.serviceClass = .interactiveVoice
         if bindLocalPort, let nwPort = NWEndpoint.Port(rawValue: port) {
             // Bind to 47804 so Android's pre-seeded UDP audio delivers immediately
             params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host.ipv4(IPv4Address.any), port: nwPort)
@@ -2740,11 +3071,14 @@ final class IosUdpAudioBridge {
     func setAecEnabled(_ enabled: Bool) {
         stateLock.lock()
         self.isAecEnabled = enabled
-        self.useNodeVoiceProcessing = enabled
+        self.useNodeVoiceProcessing = false
         let active = self.running
+        let speaker = self.isSpeakerOn
         stateLock.unlock()
-        if active && !engine.isRunning {
-            try? engine.inputNode.setVoiceProcessingEnabled(enabled)
+        if active {
+            audioQueue.async { [weak self] in
+                self?.configureAudioSession(speakerOn: speaker)
+            }
         }
     }
 
@@ -2752,11 +3086,14 @@ final class IosUdpAudioBridge {
         stateLock.lock()
         self.isSpeakerOn = speakerOn
         stateLock.unlock()
-        let session = AVAudioSession.sharedInstance()
-        try? session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+        audioQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            try? session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+        }
     }
 
-    /// Re-activates engine after CallKit activation or route changes and ensures the mic tap is live.
+    /// Re-activates engine after CallKit activation, call connect, or route changes and
+    /// always reinstalls the mic tap so it can never remain bound to a dead pre-CallKit graph.
     func ensureEngineRunning(speakerOn: Bool) {
         stateLock.lock()
         let active = running
@@ -2764,14 +3101,21 @@ final class IosUdpAudioBridge {
         stateLock.unlock()
         guard active else { return }
 
-        configureAudioSession(speakerOn: speakerOn)
-        attachSourceNodeIfNeeded()
-        if !engine.isRunning {
-            engine.prepare()
-            try? engine.start()
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let stillActive = self.running
+            self.stateLock.unlock()
+            guard stillActive else { return }
+            self.configureAudioSession(speakerOn: speakerOn)
+            self.attachSourceNodeIfNeeded()
+            if !self.engine.isRunning {
+                self.engine.prepare()
+                try? self.engine.start()
+            }
+            self.installMicTapIfReady(forceReinstall: true)
+            self.sendSilenceKick()
         }
-        installMicTapIfReady(forceReinstall: false)
-        sendSilenceKick()
     }
 
     func start() {
@@ -2783,36 +3127,42 @@ final class IosUdpAudioBridge {
         running = true
         firstPacketReported = false
         txMicCallbacks = 0
+        txNonZeroBuffers = 0
         micHealthAttempts = 0
         txResidualBuffer.removeAll(keepingCapacity: false)
         let speaker = isSpeakerOn
-        let nodeVp = useNodeVoiceProcessing
         stateLock.unlock()
 
         jitterBuffer.reset()
         micResampler.reset()
-        configureAudioSession(speakerOn: speaker)
         registerAudioObservers()
         startConnection()
 
-        if nodeVp && engine.inputNode.inputFormat(forBus: 0).channelCount > 0 {
-            try? engine.inputNode.setVoiceProcessingEnabled(true)
-        }
-        attachSourceNodeIfNeeded()
-        engine.prepare()
-        try? engine.start()
-        receiveNextPacket()
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let stillActive = self.running
+            self.stateLock.unlock()
+            guard stillActive else { return }
 
-        sendSilenceKick()
-        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            self?.sendSilenceKick()
-        }
-        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.sendSilenceKick()
-        }
+            self.configureAudioSession(speakerOn: speaker)
+            try? self.engine.inputNode.setVoiceProcessingEnabled(false)
+            self.attachSourceNodeIfNeeded()
+            self.engine.prepare()
+            try? self.engine.start()
+            self.receiveNextPacket()
 
-        installMicTapIfReady(forceReinstall: true)
-        startMicHealthWatchdog()
+            self.sendSilenceKick()
+            self.audioQueue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                self?.sendSilenceKick()
+            }
+            self.audioQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.sendSilenceKick()
+            }
+
+            self.installMicTapIfReady(forceReinstall: true)
+            self.startMicHealthWatchdog()
+        }
     }
 
     private func attachSourceNodeIfNeeded() {
@@ -2868,26 +3218,29 @@ final class IosUdpAudioBridge {
     }
 
     private func handleEngineOrRouteChanged(reinstallMic: Bool) {
-        stateLock.lock()
-        let active = running
-        let speaker = isSpeakerOn
-        stateLock.unlock()
-        guard active else { return }
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let active = self.running
+            let speaker = self.isSpeakerOn
+            self.stateLock.unlock()
+            guard active else { return }
 
-        configureAudioSession(speakerOn: speaker)
-        attachSourceNodeIfNeeded()
-        if reinstallMic {
-            installMicTapIfReady(forceReinstall: true)
-        }
-        if !engine.isRunning {
-            engine.prepare()
-            try? engine.start()
+            self.configureAudioSession(speakerOn: speaker)
+            self.attachSourceNodeIfNeeded()
+            if reinstallMic {
+                self.installMicTapIfReady(forceReinstall: true)
+            }
+            if !self.engine.isRunning {
+                self.engine.prepare()
+                try? self.engine.start()
+            }
         }
     }
 
     private func startMicHealthWatchdog() {
         micHealthTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
+        let timer = DispatchSource.makeTimerSource(queue: audioQueue)
         timer.schedule(deadline: .now() + 1.2, repeating: 1.5)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
@@ -2895,10 +3248,10 @@ final class IosUdpAudioBridge {
             let active = self.running
             let muted = self.isMuted
             let callbacks = self.txMicCallbacks
+            let nonZero = self.txNonZeroBuffers
             let attempts = self.micHealthAttempts
             let speaker = self.isSpeakerOn
-            let usingVp = self.useNodeVoiceProcessing
-            if active && !muted && callbacks == 0 {
+            if active && !muted && (callbacks == 0 || nonZero == 0) {
                 self.micHealthAttempts += 1
             }
             self.stateLock.unlock()
@@ -2908,7 +3261,7 @@ final class IosUdpAudioBridge {
                 self.micHealthTimer = nil
                 return
             }
-            if callbacks > 0 || muted {
+            if nonZero > 0 || muted {
                 return
             }
             if attempts >= 6 {
@@ -2918,20 +3271,16 @@ final class IosUdpAudioBridge {
                 self.onAudioWarning?("Allow Microphone in iPhone Settings to send voice.")
                 return
             }
-            // If inputNode.setVoiceProcessingEnabled(true) stalled the mic tap on this iOS build/CallKit session,
-            // fall back cleanly to AVAudioSession .voiceChat hardware AEC so the mic always transmits.
-            if attempts == 2 && usingVp {
-                self.stateLock.lock()
-                self.useNodeVoiceProcessing = false
-                self.stateLock.unlock()
+            // Restart engine cleanly if tap stalled OR delivered only all-zero digital silence.
+            if callbacks == 0 || attempts == 2 || attempts == 4 {
                 self.restartEngineWithoutNodeVoiceProcessing(speakerOn: speaker)
-                return
-            }
-            self.configureAudioSession(speakerOn: speaker)
-            self.installMicTapIfReady(forceReinstall: true)
-            if !self.engine.isRunning {
-                self.engine.prepare()
-                try? self.engine.start()
+            } else {
+                self.configureAudioSession(speakerOn: speaker)
+                self.installMicTapIfReady(forceReinstall: true)
+                if !self.engine.isRunning {
+                    self.engine.prepare()
+                    try? self.engine.start()
+                }
             }
         }
         self.micHealthTimer = timer
@@ -3009,7 +3358,7 @@ final class IosUdpAudioBridge {
         micTapInstalled = true
         stateLock.unlock()
 
-        // Passing format: nil lets CoreAudio match the live node format cleanly across VPIO/route changes
+        // Passing format: nil lets CoreAudio match the live node format cleanly across route changes
         input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             guard let self else { return }
             self.stateLock.lock()
@@ -3019,8 +3368,13 @@ final class IosUdpAudioBridge {
             }
             self.stateLock.unlock()
             guard shouldSend else { return }
-            if let pcm16 = self.micResampler.convertTo16kHzInt16Data(buffer) {
-                self.sendPcmData(pcm16)
+            if let result = self.micResampler.convertTo16kHzInt16Data(buffer) {
+                if result.peakAbs > 0.0005 {
+                    self.stateLock.lock()
+                    self.txNonZeroBuffers &+= 1
+                    self.stateLock.unlock()
+                }
+                self.sendPcmData(result.data)
             }
         }
 
@@ -3049,21 +3403,25 @@ final class IosUdpAudioBridge {
         micTapInstalled = false
         sourceAttached = false
         txResidualBuffer.removeAll(keepingCapacity: false)
+        let activeConn = connection
         stateLock.unlock()
 
-        micHealthTimer?.cancel()
-        micHealthTimer = nil
         removeAudioObservers()
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        if let node = sourceNode {
-            engine.detach(node)
-            sourceNode = nil
+        activeConn.cancel()
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.micHealthTimer?.cancel()
+            self.micHealthTimer = nil
+            self.engine.inputNode.removeTap(onBus: 0)
+            self.engine.stop()
+            if let node = self.sourceNode {
+                self.engine.detach(node)
+                self.sourceNode = nil
+            }
+            self.jitterBuffer.reset()
+            self.micResampler.reset()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
-        jitterBuffer.reset()
-        micResampler.reset()
-        connection.cancel()
-        try? AVAudioSession.sharedInstance().setActive(false)
     }
 
     private func sendPcmData(_ data: Data) {
@@ -3117,12 +3475,20 @@ final class IosUdpAudioBridge {
 
     private func configureAudioSession(speakerOn: Bool) {
         let session = AVAudioSession.sharedInstance()
+        stateLock.lock()
+        let mode: AVAudioSession.Mode = isAecEnabled ? .voiceChat : .default
+        stateLock.unlock()
         let options: AVAudioSession.CategoryOptions = speakerOn
             ? [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
             : [.allowBluetooth, .allowBluetoothA2DP]
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+        do {
+            try session.setCategory(.playAndRecord, mode: mode, options: options)
+        } catch {
+            try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth])
+        }
         try? session.setPreferredSampleRate(ActorConstants.sampleRate)
         try? session.setPreferredIOBufferDuration(0.02)
+        try? session.setPreferredInputNumberOfChannels(1)
         try? session.setActive(true)
         try? session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
     }

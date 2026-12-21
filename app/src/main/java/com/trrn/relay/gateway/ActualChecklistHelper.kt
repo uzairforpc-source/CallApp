@@ -2,8 +2,6 @@ package com.trrn.relay.gateway
 
 import android.Manifest
 import android.app.role.RoleManager
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -166,52 +164,6 @@ object ActualChecklistHelper {
 
     fun hasRuntimePermissions(context: Context): Boolean {
         return missingRuntimePermissions(context).isEmpty()
-    }
-
-    fun requiredBluetoothPermissions(): List<String> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            listOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE
-            )
-        } else {
-            emptyList()
-        }
-    }
-
-    fun hasBluetoothPermissions(context: Context): Boolean {
-        return requiredBluetoothPermissions().all {
-            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-        }
-    }
-
-    fun isBluetoothEnabled(context: Context): Boolean {
-        return runCatching {
-            val bm = context.getSystemService(BluetoothManager::class.java)
-            bm?.adapter?.isEnabled == true
-        }.getOrDefault(false)
-    }
-
-    fun enableBluetoothViaRootOrSettings(context: Context): Pair<Boolean, String> {
-        if (RootShell.hasRoot()) {
-            RootShell.exec("svc bluetooth enable 2>/dev/null || cmd bluetooth_manager enable 2>/dev/null")
-            Thread.sleep(800L)
-            if (isBluetoothEnabled(context)) {
-                return true to "Bluetooth turned on."
-            }
-        }
-        runCatching {
-            val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        }.onFailure {
-            runCatching {
-                context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }
-        }
-        return isBluetoothEnabled(context) to "Turn on Bluetooth to enable auto-wake and Hotspot signaling."
     }
 
     fun requiredWifiAndLocationPermissions(): List<String> {
@@ -471,9 +423,6 @@ EOF
             Manifest.permission.READ_CONTACTS -> "Contacts"
             Manifest.permission.READ_CALL_LOG -> "Call Log"
             Manifest.permission.POST_NOTIFICATIONS -> "Notifications"
-            Manifest.permission.BLUETOOTH_SCAN -> "BT Scan"
-            Manifest.permission.BLUETOOTH_CONNECT -> "BT Connect"
-            Manifest.permission.BLUETOOTH_ADVERTISE -> "BT Advertise"
             Manifest.permission.ACCESS_FINE_LOCATION -> "Location"
             Manifest.permission.NEARBY_WIFI_DEVICES -> "Nearby Wi-Fi"
             else -> permission.substringAfterLast('.')

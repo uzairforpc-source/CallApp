@@ -94,6 +94,13 @@ class AppPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_VIRTUAL_HEADPHONE, enabled).apply()
     }
 
+    fun isMuteAndroidMicDuringRelay(): Boolean =
+        prefs.getBoolean(KEY_MUTE_ANDROID_MIC_RELAY, false)
+
+    fun setMuteAndroidMicDuringRelay(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_MUTE_ANDROID_MIC_RELAY, enabled).apply()
+    }
+
     fun isAutoNetworkRecoveryEnabled(): Boolean =
         prefs.getBoolean(KEY_AUTO_NETWORK_RECOVERY, true)
 
@@ -189,6 +196,7 @@ class AppPreferences(context: Context) {
         private const val KEY_GW_HAS_BOUND = "gateway_has_bound"
         private const val KEY_MUTE_ACTUAL_HARDWARE = "mute_actual_hardware_during_call"
         private const val KEY_VIRTUAL_HEADPHONE = "virtual_headphone_during_call"
+        private const val KEY_MUTE_ANDROID_MIC_RELAY = "mute_android_mic_during_relay"
         private const val KEY_AUTO_NETWORK_RECOVERY = "auto_network_recovery"
         private const val KEY_SHARED_WIFI_SSIDS = "shared_wifi_ssids"
         private const val KEY_HOTSPOT_SSID = "fallback_hotspot_ssid"

@@ -7,7 +7,6 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Process
@@ -36,8 +35,11 @@ data class AudioCapabilityReport(
 /**
  * Gateway-side cellular audio bridge with bounded jitter smoothing:
  * - Captures cellular downlink/ringback audio using VOICE_CALL with VOICE_DOWNLINK fallback.
- * - Buffers incoming Actor mic PCM through a small jitter queue (2-frame pre-buffer, max 12 frames)
- *   and writes full frames cleanly to TYPE_TELEPHONY so audio never jerks or clips mid-word.
+ * - Injects Actor iPhone mic PCM into AudioDeviceInfo.TYPE_TELEPHONY using USAGE_MEDIA first
+ *   (so STREAM_VOICE_CALL = 0 never multiplies uplink voice by 0.0!) with USAGE_VOICE_COMMUNICATION
+ *   fallback, sets PERFORMANCE_MODE_NONE (compatible with incall_music mixPorts), forces
+ *   DEVICE_OUT_TELEPHONY_TX volume index to MAX, verifies routedDevice == TYPE_TELEPHONY after
+ *   playback starts so audio never leaks to the speaker, and logs exact uplink health stats.
  */
 class GatewayAudioBridge(
     private val context: Context,
@@ -48,13 +50,19 @@ class GatewayAudioBridge(
     private var captureJob: Job? = null
     private var playbackJob: Job? = null
     private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
-    private val uplinkQueue = ArrayBlockingQueue<ByteArray>(12) // Max ~240ms jitter cap
+    @Volatile private var audioTrack: AudioTrack? = null
+    @Volatile private var incallMusicEnabledSet: Boolean = false
+    private val uplinkQueue = ArrayBlockingQueue<ByteArray>(10) // Max ~200ms jitter cap
     private val txFrameCount = AtomicLong(0)
     private val rxFrameCount = AtomicLong(0)
     private val nonZeroTxFrames = AtomicLong(0)
+    private val nonZeroRxFrames = AtomicLong(0)
+    private val writtenUplinkFrames = AtomicLong(0)
+    private val writeErrorCount = AtomicLong(0)
     private val consecutiveZeroFrames = AtomicLong(0)
     private val silentWarningLogged = AtomicBoolean(false)
+    private val writeErrorLogged = AtomicBoolean(false)
+    private val routeVerified = AtomicBoolean(false)
 
     fun inspectCapabilities(): AudioCapabilityReport {
         val hasCapture = ContextCompat.checkSelfPermission(
@@ -116,41 +124,74 @@ class GatewayAudioBridge(
             return report
         }
 
-        // 1. Setup jitter-tolerant AudioTrack routed to TYPE_TELEPHONY for smooth uplink injection (120ms buffer)
+        // 1. Setup AudioTrack routed to TYPE_TELEPHONY for smooth low-latency uplink injection (80ms buffer)
         val minTrackBuf = AudioTrack.getMinBufferSize(
             TrrnConstants.SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 6)
+        ).coerceAtLeast(TrrnConstants.PCM_BYTES_PER_FRAME * 4)
 
         if (report.telephonyOutputDevice != null) {
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(TrrnConstants.SAMPLE_RATE_HZ)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .build()
-                )
-                .setBufferSizeInBytes(minTrackBuf)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .build()
+            // Enable Qualcomm incall_music path (harmless no-op on MTK/Samsung)
+            runCatching {
+                audioManager?.setParameters("incall_music_enabled=true")
+                incallMusicEnabledSet = true
+            }
+            // Ensure DEVICE_OUT_TELEPHONY_TX volume is MAX for both STREAM_MUSIC and STREAM_VOICE_CALL
+            // without touching EARPIECE, SPEAKER, or HEADPHONE volumes.
+            boostTelephonyTxDeviceVolume()
 
-            val routed = track.setPreferredDevice(report.telephonyOutputDevice)
-            if (!routed) {
-                onDiagnostic("WARN: AudioTrack.setPreferredDevice(TYPE_TELEPHONY) returned false — releasing track to prevent internal speaker leak.")
-                runCatching { track.release() }
+            // Try USAGE_MEDIA first so STREAM_VOICE_CALL=0 never silences iPhone mic uplink;
+            // fall back to USAGE_VOICE_COMMUNICATION if this HAL requires it for Telephony Tx.
+            val usageCandidates = listOf(
+                AudioAttributes.USAGE_MEDIA to "USAGE_MEDIA",
+                AudioAttributes.USAGE_VOICE_COMMUNICATION to "USAGE_VOICE_COMMUNICATION"
+            )
+            var createdTrack: AudioTrack? = null
+            for ((usage, usageLabel) in usageCandidates) {
+                val track = runCatching {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(usage)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setSampleRate(TrrnConstants.SAMPLE_RATE_HZ)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(minTrackBuf)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                        .build()
+                }.getOrNull() ?: continue
+
+                val routed = track.setPreferredDevice(report.telephonyOutputDevice)
+                if (!routed) {
+                    onDiagnostic("WARN: setPreferredDevice(TYPE_TELEPHONY) rejected $usageLabel — trying next.")
+                    runCatching { track.release() }
+                    continue
+                }
+                runCatching { track.setVolume(1.0f) }
+                runCatching { track.play() }
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    onDiagnostic("WARN: AudioTrack($usageLabel) did not enter PLAYING state — trying next.")
+                    runCatching { track.release() }
+                    continue
+                }
+                val musicVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
+                onDiagnostic("Uplink AudioTrack ready: $usageLabel -> TYPE_TELEPHONY (id=${report.telephonyOutputDevice.id}, buf=${minTrackBuf}B, musicVol=$musicVol).")
+                createdTrack = track
+                break
+            }
+            if (createdTrack != null) {
+                audioTrack = createdTrack
             } else {
-                onDiagnostic("AudioTrack routed to TYPE_TELEPHONY (${report.telephonyOutputDevice.id}, buf=${minTrackBuf}B).")
-                track.play()
-                audioTrack = track
+                onDiagnostic("WARN: Could not route any AudioTrack to TYPE_TELEPHONY — caller will not hear iPhone mic.")
             }
         } else {
             onDiagnostic("WARN: Skipping TYPE_TELEPHONY AudioTrack injection; HAL does not expose telephony output sink.")
@@ -192,11 +233,7 @@ class GatewayAudioBridge(
 
         if (initializedRecord == null) {
             onDiagnostic("ERROR: Both VOICE_CALL and VOICE_DOWNLINK capture failed. Downlink audio unavailable.")
-            runCatching {
-                audioTrack?.stop()
-                audioTrack?.release()
-            }
-            audioTrack = null
+            releaseUplinkTrack()
             return report.copy(
                 halStatus = AudioHalStatus.UNSUPPORTED_VOICE_CALL_SOURCE,
                 diagnosticMessage = "HAL rejected VOICE_CALL and VOICE_DOWNLINK AudioRecord sources."
@@ -208,8 +245,13 @@ class GatewayAudioBridge(
         txFrameCount.set(0)
         rxFrameCount.set(0)
         nonZeroTxFrames.set(0)
+        nonZeroRxFrames.set(0)
+        writtenUplinkFrames.set(0)
+        writeErrorCount.set(0)
         consecutiveZeroFrames.set(0)
         silentWarningLogged.set(false)
+        writeErrorLogged.set(false)
+        routeVerified.set(false)
         running.set(true)
         initializedRecord.startRecording()
 
@@ -223,17 +265,7 @@ class GatewayAudioBridge(
                     if (n == 1L) {
                         onDiagnostic("Capturing cellular call/ringback audio — streaming to Actor phone.")
                     }
-                    var hasSignal = false
-                    var i = 0
-                    while (i + 1 < frame.size) {
-                        val sample = ((frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 0xFF)).toShort().toInt()
-                        if (sample > 8 || sample < -8) {
-                            hasSignal = true
-                            break
-                        }
-                        i += 2
-                    }
-                    if (hasSignal) {
+                    if (hasAudiblePcm(frame, threshold = 8)) {
                         nonZeroTxFrames.incrementAndGet()
                         consecutiveZeroFrames.set(0)
                         silentWarningLogged.set(false)
@@ -262,8 +294,34 @@ class GatewayAudioBridge(
                     primed = true
                     val next = uplinkQueue.poll(60L, TimeUnit.MILLISECONDS)
                     if (next != null) {
-                        runCatching {
+                        val written = runCatching {
                             activeTrack.write(next, 0, next.size, AudioTrack.WRITE_BLOCKING)
+                        }.getOrElse { err ->
+                            if (writeErrorLogged.compareAndSet(false, true)) {
+                                onDiagnostic("ERROR: Uplink AudioTrack.write threw: ${err.message}")
+                            }
+                            -1
+                        }
+                        if (written < 0) {
+                            writeErrorCount.incrementAndGet()
+                            if (writeErrorLogged.compareAndSet(false, true)) {
+                                onDiagnostic("ERROR: Uplink AudioTrack.write returned $written (state=${activeTrack.playState}).")
+                            }
+                        } else if (written > 0) {
+                            val total = writtenUplinkFrames.incrementAndGet()
+                            // Verify actual routed device right after first writes (prevent speaker leak!)
+                            if (total == 5L && routeVerified.compareAndSet(false, true)) {
+                                val actualType = runCatching { activeTrack.routedDevice?.type }.getOrNull()
+                                if (actualType != null && actualType != AudioDeviceInfo.TYPE_TELEPHONY) {
+                                    onDiagnostic("WARN: Uplink AudioTrack routed to device type=$actualType instead of TYPE_TELEPHONY — stopping track to prevent speaker leak.")
+                                    releaseUplinkTrack()
+                                    break
+                                } else {
+                                    onDiagnostic("Uplink verified: routedDevice=${actualType ?: "pending/TYPE_TELEPHONY"}, nonZeroRx=${nonZeroRxFrames.get()}/${rxFrameCount.get()}.")
+                                }
+                            } else if (total == 100L) {
+                                onDiagnostic("Uplink health: rx=${rxFrameCount.get()}, nonZeroRx=${nonZeroRxFrames.get()}, written=$total, errs=${writeErrorCount.get()}.")
+                            }
                         }
                     } else {
                         primed = false
@@ -281,11 +339,21 @@ class GatewayAudioBridge(
 
     fun hasSilentCaptureWarning(): Boolean = isCapturing() && consecutiveZeroFrames.get() >= 25L
 
+    fun isUplinkTrackActive(): Boolean = running.get() && audioTrack != null
+
     fun writeRemoteUplinkPcm(pcmFrame: ByteArray) {
         if (!running.get() || audioTrack == null) return
         val n = rxFrameCount.incrementAndGet()
+        if (hasAudiblePcm(pcmFrame, threshold = 12)) {
+            val nz = nonZeroRxFrames.incrementAndGet()
+            if (nz == 1L) {
+                onDiagnostic("Receiving live voice audio from iPhone mic (first non-zero frame #$n).")
+            }
+        }
         if (n == 1L) {
-            onDiagnostic("Receiving Actor mic audio over UDP.")
+            onDiagnostic("Receiving Actor mic UDP packets (frame=${pcmFrame.size}B).")
+        } else if (n == 100L && nonZeroRxFrames.get() == 0L) {
+            onDiagnostic("WARN: Received 100 iPhone mic frames but all were silent — check iPhone Microphone permission / mute.")
         }
         // Keep queue bounded without stalling the UDP receive thread
         if (!uplinkQueue.offer(pcmFrame)) {
@@ -294,13 +362,61 @@ class GatewayAudioBridge(
         }
     }
 
+    private fun hasAudiblePcm(frame: ByteArray, threshold: Int): Boolean {
+        var i = 0
+        while (i + 1 < frame.size) {
+            val sample = ((frame[i + 1].toInt() shl 8) or (frame[i].toInt() and 0xFF)).toShort().toInt()
+            if (sample > threshold || sample < -threshold) {
+                return true
+            }
+            i += 2
+        }
+        return false
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun boostTelephonyTxDeviceVolume() {
+        val am = audioManager ?: return
+        runCatching {
+            val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL).coerceAtLeast(1)
+            val audioSystemClass = Class.forName("android.media.AudioSystem")
+            val method = audioSystemClass.getMethod(
+                "setStreamVolumeIndex",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+            runCatching { method.invoke(null, AudioManager.STREAM_MUSIC, maxMusic, DEVICE_OUT_TELEPHONY_TX) }
+            runCatching { method.invoke(null, AudioManager.STREAM_VOICE_CALL, maxVoice, DEVICE_OUT_TELEPHONY_TX) }
+        }
+    }
+
+    private fun releaseUplinkTrack() {
+        val track = audioTrack
+        audioTrack = null
+        runCatching {
+            track?.stop()
+            track?.release()
+        }
+        if (incallMusicEnabledSet) {
+            incallMusicEnabledSet = false
+            runCatching { audioManager?.setParameters("incall_music_enabled=false") }
+        }
+    }
+
     fun stopBridge() {
         running.set(false)
         txFrameCount.set(0)
         rxFrameCount.set(0)
         nonZeroTxFrames.set(0)
+        nonZeroRxFrames.set(0)
+        writtenUplinkFrames.set(0)
+        writeErrorCount.set(0)
         consecutiveZeroFrames.set(0)
         silentWarningLogged.set(false)
+        writeErrorLogged.set(false)
+        routeVerified.set(false)
         uplinkQueue.clear()
         captureJob?.cancel()
         captureJob = null
@@ -311,10 +427,10 @@ class GatewayAudioBridge(
             audioRecord?.release()
         }
         audioRecord = null
-        runCatching {
-            audioTrack?.stop()
-            audioTrack?.release()
-        }
-        audioTrack = null
+        releaseUplinkTrack()
+    }
+
+    companion object {
+        private const val DEVICE_OUT_TELEPHONY_TX = 0x10000
     }
 }
